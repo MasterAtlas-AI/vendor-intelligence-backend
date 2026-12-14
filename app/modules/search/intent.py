@@ -28,6 +28,7 @@ FIELDS = {
     "industries": "industries",
     "certifications": "certifications",
 }
+INDUSTRY_WORDS = re.compile(r"\b(offshore)\b", re.IGNORECASE)
 STOPWORDS = {"for", "the", "and", "with", "in", "of", "a", "an", "to", "on", "or", "from", "suppliers", "supplier",
              "vendors", "vendor", "manufacturers", "manufacturer", "companies", "company", "find", "show", "me",
              "who", "make", "makes", "suitable", "based", "located",
@@ -145,6 +146,12 @@ def parse_local(query: str, tax: Taxonomy) -> SearchIntent:
         codes, extra = _query_equipment(query, tax)
         found["equipment"] |= codes
         spans += extra
+    # Industry words too generic for the phrase index ("Offshore" as a lone label) but clear in a search query.
+    for m in INDUSTRY_WORDS.finditer(query):
+        code = m.group(1).lower()
+        if ("industries", code) in tax.ids:
+            found["industries"].add(code)
+            spans.append(m.span())
     for code, start, end in _class_approvals(query, tax):
         found["certifications"].add(code)
         spans.append((start, end))

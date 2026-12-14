@@ -445,6 +445,9 @@ def _merge_intents(intents: list[SearchIntent]) -> SearchIntent | None:
     )
 
 
+INDUSTRY_LABELS = {"fpso": "FPSO", "offshore": "offshore", "lng": "LNG", "marine": "marine"}
+
+
 def _shortlist_row(
     ref: str,
     v: VendorDetail,
@@ -468,6 +471,12 @@ def _shortlist_row(
     elif avl == "not_approved":
         flags.append("Not approved on your vendor list")
     flags += [f"{m} not on record" for m in fit.missing]
+    # Industry experience asked for ("…for FPSO", "offshore …"): a soft flag, not a requirement, since few records
+    # list industries; FPSO project references count as FPSO experience.
+    have_industries = {i.code for i in v.industries}
+    for code in req.industries if req else []:
+        if code not in have_industries and not (code == "fpso" and fpso):
+            flags.append(f"No {INDUSTRY_LABELS.get(code, code.replace('_', ' '))} experience on record")
     if not references:
         flags.append("No project references on record")
     if not v.certifications:
