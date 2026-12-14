@@ -107,6 +107,32 @@ VENDOR_TYPES = {
         "Service provider",
     )
 }
+_LINK = re.compile(r"\(?\[[^\]\[]+\]\(([^()\s]*(?:\([^()]*\))?[^()\s]*)\)\)?")
+_CITE = re.compile(r"\[[VWHDM]\d+\]")
+
+
+def _strip_links(text: str) -> str:
+    """The answer cites pages as [W1], never as markdown links: a link the model wrote anyway is dropped, keeping the
+    [W1]-style reference it carried (a search tool's "([site]([W3]?utm_source=openai))" becomes " [W3]")."""
+
+    def swap(m: re.Match[str]) -> str:
+        cite = _CITE.search(m.group(1))
+        return f" {cite.group(0)}" if cite else ""
+
+    return _LINK.sub(swap, text)
+
+
+# Marketplaces, B2B portals, directories and social sites: a page there never counts as a supplier's own site, so a web
+# supplier whose only site is one of these is a generic hit and is dropped.
+GENERIC_WEB_DOMAINS = frozenset(
+    {
+        "alibaba.com", "aliexpress.com", "made-in-china.com", "indiamart.com", "tradeindia.com", "exportersindia.com",
+        "globalsources.com", "dhgate.com", "ec21.com", "ecplaza.net", "tradekey.com", "thomasnet.com", "globalspec.com",
+        "europages.com", "kompass.com", "yellowpages.com", "dnb.com", "zoominfo.com", "crunchbase.com",
+        "linkedin.com", "facebook.com", "twitter.com", "x.com", "youtube.com", "instagram.com", "wikipedia.org",
+        "amazon.com", "ebay.com", "mfg.com", "directindustry.com", "machinio.com", "bizvibe.com", "ensun.io",
+    }
+)
 # "approved vendors / suppliers", "AVL", "approved vendor list": the organization's own approved vendors only.
 APPROVED = re.compile(
     r"\b(approved\s+(vendors?|suppliers?|manufacturers?|makers?|oems?|sources?|list)|avl)\b",
@@ -929,7 +955,7 @@ class AssistantService:
             if web and plan.intent in ("find_vendors", "compare", "knowledge_question")
             else []
         )
-        text, removed = self._ground(answer.answer, refs, pages, {**shared, **shared_docs, **shared_codes})
+        text, removed = self._ground(_strip_links(answer.answer), refs, pages, {**shared, **shared_docs, **shared_codes})
         if code_question:
             text = _with_codes(text, code_refs, shared=bool(shared_codes))
         else:
@@ -1223,6 +1249,8 @@ class AssistantService:
             domain = registrable_domain(site) if site else None
             if domain and domain in shortlisted_domains:
                 continue
+            if domain and domain in GENERIC_WEB_DOMAINS:
+                continue  # a marketplace or directory page, not the supplier's own site
             page = pages.get(f.source_ref.strip().strip("[]"))
             if page is None:
                 if not domain or domain not in searched:
