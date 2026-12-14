@@ -13,6 +13,7 @@ from app.ai.service import AiService, CallContext
 from app.discovery.classify import _phrase_index, taxonomy_text
 from app.domain.normalization import normalize_country
 from app.modules.imports.importer import Taxonomy
+from app.modules.imports.pdf_extract import label_variants, tokens
 from app.modules.search.schemas import SearchIntent
 
 STANDARD = re.compile(
@@ -29,7 +30,11 @@ FIELDS = {
 }
 STOPWORDS = {"for", "the", "and", "with", "in", "of", "a", "an", "to", "on", "or", "from", "suppliers", "supplier",
              "vendors", "vendor", "manufacturers", "manufacturer", "companies", "company", "find", "show", "me",
-             "who", "make", "makes", "suitable", "based", "located"}  # fmt: skip
+             "who", "make", "makes", "suitable", "based", "located",
+             # question words: who/what is asked for, not what it is (approval and the AVL are read separately)
+             "which", "what", "where", "our", "we", "us", "my", "is", "are", "do", "does", "have", "has", "any", "all",
+             "list", "give", "get", "need", "looking", "please", "by", "approved", "avl", "used", "that", "can",
+             "best", "top", "good", "available", "provide", "provides", "supply", "supplies"}  # fmt: skip
 
 PARSE = register(
     Prompt(
@@ -53,6 +58,63 @@ def _deepest(codes: set[str]) -> list[str]:
     return sorted(c for c in codes if not any(o != c and o.startswith(c + ".") for o in codes))
 
 
+# Class-society acronyms as people write them, for the type approvals in the taxonomy ("ABS" -> ABS_TA).
+CLASS_SOCIETIES = {"abs": "ABS", "dnv": "DNV", "dnvgl": "DNV", "lr": "LR", "lloyds": "LR", "bv": "BV",
+                   "bureau veritas": "BV", "ccs": "CCS", "nk": "NK", "classnk": "NK", "kr": "KR", "irs": "IRS",
+                   "rina": "RINA"}  # fmt: skip
+
+
+def _class_approvals(query: str, tax: Taxonomy) -> list[tuple[str, int, int]]:
+    """Type approvals of a class society named in the query ("approved by ABS" -> ABS type approval)."""
+    out: list[tuple[str, int, int]] = []
+    for m in re.finditer(
+        r"\b(abs|dnv(?:\s?gl)?|lloyds|lr|bv|bureau veritas|ccs|classnk|nk|kr|irs|rina)\b", query, re.I
+    ):
+        society = CLASS_SOCIETIES.get(
+            re.sub(r"\s+", "", m.group(1).lower()).replace("bureauveritas", "bureau veritas")
+        )
+        code = f"{society}_TA"
+        if society and ("certifications", code) in tax.ids:
+            out.append((code, m.start(), m.end()))
+    return out
+
+
+def _query_equipment(query: str, tax: Taxonomy) -> tuple[set[str], list[tuple[int, int]]]:
+    """Equipment in a short search query the phrase matcher passes over, because it is tuned for long documents:
+    a one-word name ("pump manufacturers in Norway" -> Pumps), and a phrase shared by several categories when the
+    query's equipment word settles it ("seawater lift pumps": the pump category, not the cooling-water system)."""
+    toks = tokens(query)
+    words = [t for t, _ in toks]
+    single: dict[str, set[str]] = {}
+    phrases: dict[tuple[str, ...], set[str]] = {}
+    for code, names in tax.labels.get("equipment", []):
+        for name in names:
+            for variant in label_variants(name):
+                key = tuple(t for t, _ in tokens(variant))
+                if len(key) == 1 and key[0].isalpha() and len(key[0]) >= 4:
+                    single.setdefault(key[0], set()).add(code)
+                elif len(key) >= 2:
+                    phrases.setdefault(key, set()).add(code)
+    roots = {next(iter(codes)).split(".")[0] for w, codes in single.items() if w in words and len(codes) == 1}
+    found: set[str] = set()
+    spans: list[tuple[int, int]] = []
+    for i in range(len(toks)):
+        for key, codes in phrases.items():
+            if len(codes) > 1 and tuple(words[i : i + len(key)]) == key:
+                settled = {c for c in codes if c.split(".")[0] in roots}
+                if len(settled) == 1:
+                    found |= settled
+                    end = toks[i + len(key)][1] if i + len(key) < len(toks) else len(query)
+                    spans.append((toks[i][1], end))
+    if not found:
+        for i, (w, start) in enumerate(toks):
+            codes = single.get(w, set())
+            if len(codes) == 1:
+                found |= codes
+                spans.append((start, toks[i + 1][1] if i + 1 < len(toks) else len(query)))
+    return found, spans
+
+
 def parse_local(query: str, tax: Taxonomy) -> SearchIntent:
     found: dict[str, set[str]] = {k: set() for k in FIELDS}
     spans: list[tuple[int, int]] = []
@@ -66,9 +128,9 @@ def parse_local(query: str, tax: Taxonomy) -> SearchIntent:
         spans.append(m.span())
     countries: list[str] = []
     country_words: set[str] = set()
-    for m in re.finditer(r"[A-Za-z][A-Za-z .'-]{2,30}", query):
+    words = re.findall(r"[A-Za-z][A-Za-z.'-]*", query)
+    if words:
         # Whole multi-word names first ("United Arab Emirates"), then single words; two-letter codes only in capitals.
-        words = m.group(0).split()
         for size in (3, 2, 1):
             for i in range(len(words) - size + 1):
                 phrase = " ".join(words[i : i + size])
@@ -79,9 +141,19 @@ def parse_local(query: str, tax: Taxonomy) -> SearchIntent:
     countries += [
         w for w in re.findall(r"\b[A-Z]{2}\b", query) if normalize_country(w) and w not in countries
     ]
-    left = query
-    for start, end in sorted(spans, reverse=True):
-        left = left[:start] + " " + left[end:]
+    if not found["equipment"]:
+        codes, extra = _query_equipment(query, tax)
+        found["equipment"] |= codes
+        spans += extra
+    for code, start, end in _class_approvals(query, tax):
+        found["certifications"].add(code)
+        spans.append((start, end))
+    # Blank out what was recognised rather than cutting it out: spans can overlap ("API 610" inside "API 610 BB2
+    # pumps"), and cutting one shifts the text under the next, eating letters of the words after it.
+    chars = list(query)
+    for start, end in spans:
+        chars[start:end] = " " * (end - start)
+    left = "".join(chars)
     keywords = " ".join(
         w
         for w in re.findall(r"[\w.+-]+", left)

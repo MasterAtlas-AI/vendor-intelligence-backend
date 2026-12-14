@@ -20,13 +20,16 @@ import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any
 
+import structlog
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.ai.ports import Citation
+from app.ai.ports import AIError, Citation, LLMResult
 from app.ai.service import AINotAvailable, AiService, CallContext
 from app.core.exceptions import NotFound
 from app.db.session import open_session
@@ -44,6 +47,7 @@ from app.modules.assistant.schemas import (
     ChatRequest,
     ChatResponse,
     CitedVendor,
+    CodeMatch,
     ConversationDetail,
     DimensionScores,
     DocumentMatch,
@@ -59,12 +63,17 @@ from app.modules.assistant.schemas import (
 from app.modules.equipment.documents import DocumentHit, find_documents
 from app.modules.equipment.schemas import EquipmentSearch, ProjectEquipmentRead
 from app.modules.equipment.service import EquipmentService
+from app.modules.materials.answer import CODE_QUESTION, CODE_TOKEN, VENDOR_WORDS, find_codes
+from app.modules.materials.models import MaterialCode
 from app.modules.search.schemas import SearchFilters, SearchHit, SearchIntent, SearchRequest, SearchResponse
 from app.modules.search.service import SearchService, taxonomy
+from app.modules.taxonomy.models import EquipmentCategory
 from app.modules.tenants.policy import ai_controls
 from app.modules.vendors.models import Vendor, VendorAlias, VendorDomain
 from app.modules.vendors.schemas import VendorDetail
 from app.modules.vendors.service import VendorQueryService
+
+log = structlog.get_logger(__name__)
 
 MAX_SEARCHES = 5  # knowledge-base searches per question
 MAX_NAMED = 5
@@ -78,10 +87,25 @@ REF = re.compile(r"\[(V\d{1,2})\]")
 WEB_REF = re.compile(r"\[(W\d{1,2})\]")
 HIST_REF = re.compile(r"\[(H\d{1,2})\]")  # the organization's own equipment lines
 DOC_REF = re.compile(r"\[(D\d{1,2})\]")  # and its project documents
+CODE_REF = re.compile(r"\[(M\d{1,2})\]")  # and its SAP material / service codes
 DOCUMENTS = 5
 HISTORY_LINES = 10
 WEB_PAGES = 99  # web pages the answer and the web-supplier list may point at
 WEB_VENDORS = 50  # suppliers found on the web, beyond the shortlist
+# What a web supplier is, as the answer prompt names them (anything else is left blank rather than guessed).
+VENDOR_TYPES = {
+    t.lower(): t
+    for t in (
+        "OEM",
+        "Distributor",
+        "Stockist",
+        "Trader",
+        "Fabricator",
+        "System integrator",
+        "EPC",
+        "Service provider",
+    )
+}
 # "approved vendors / suppliers", "AVL", "approved vendor list": the organization's own approved vendors only.
 APPROVED = re.compile(
     r"\b(approved\s+(vendors?|suppliers?|manufacturers?|makers?|oems?|sources?|list)|avl)\b",
@@ -101,11 +125,15 @@ def _title(question: str) -> str:
 
 
 def _record(
-    ref: str, v: VendorDetail, private: bool = False, history: tuple[int, int] | None = None
+    ref: str,
+    v: VendorDetail,
+    private: bool = False,
+    history: tuple[int, int] | None = None,
+    fit: "Fit | None" = None,
 ) -> dict[str, Any]:
     """What the answer model sees about one vendor: approved facts only, compact. The organization's own data (AVL
     status, tags, project history) is included only when it allows sharing private data with the AI provider."""
-    record = {
+    record: dict[str, Any] = {
         "ref": ref,
         "name": v.display_name,
         "legal_name": v.legal_name if v.legal_name != v.display_name else None,
@@ -141,6 +169,10 @@ def _record(
             for p in v.projects[:10]
         ],
     }
+    if fit is not None:
+        record["meets_requirements"] = not fit.missing
+        if fit.missing:
+            record["not_on_record"] = fit.missing
     if private:
         record["avl_status"] = v.tenant.avl_status.value if v.tenant else None
         record["tags"] = v.tenant.tags if v.tenant else []
@@ -190,6 +222,209 @@ def _mentions(v: VendorDetail, words: re.Pattern[str] | None) -> bool:
     return bool(words.search(v.description or "")) or any(words.search(x.name or "") for x in v.services)
 
 
+ANSWER_SECONDS = 240  # the answer with web search; past this, it is written from the records alone
+# Where the AI sometimes spills its output fields into the answer text ("cited_refs: [...]", "web_vendors: [...]").
+FIELD_SPILL = re.compile(
+    r"^\s*(cited_refs|web_sources|web_vendors|follow_ups|actions)\s*:|^\s*actions you can take\b", re.I | re.M
+)
+CLOSING_OFFER = re.compile(
+    r"^(if you (want|would like|'d like|need)|would you like|do you want|let me know|shall i|should i|i can also)\b",
+    re.I,
+)
+MD_LINK = re.compile(r"\s*\(?\[([^\]]{1,120})\]\((https?://[^)\s]+)\)\)?")
+NAME_NOTE = re.compile(
+    r"\s*\((?=[^)]*\b(list|listed|listing|example|examples|directory|directories|market|refurb|formerly|family|"
+    r"aggregator|distributors?)\b)[^)]*\)",
+    re.I,
+)
+
+
+def _clean_name(name: str) -> str:
+    """A web supplier's name without the AI's notes in brackets ("FS-Elliott (listed by industry directories)")."""
+    return " ".join(NAME_NOTE.sub("", name).split()).strip(" -/")[:200]
+
+
+def _repair(answer: AssistantAnswer, renamed: dict[str, str]) -> AssistantAnswer:
+    """The answer text as the user should read it: the AI's own page ids renumbered to [W1]..., anything after an
+    output field it spilled into the text cut off, and pasted markdown links dropped (the pages are listed apart)."""
+    text = answer.answer
+    if m := FIELD_SPILL.search(text):
+        text = text[: m.start()].rstrip()
+    for old, new in renamed.items():
+        text = re.sub(rf"\[?{re.escape(old)}\]?", f"[{new}]", text)
+    text = MD_LINK.sub("", text)
+    # A closing offer ("If you want, I can: ...") promises things the assistant can't do from here: drop it.
+    paragraphs = re.split(r"\n\s*\n", text.strip())
+    while len(paragraphs) > 1 and CLOSING_OFFER.match(paragraphs[-1].strip()):
+        paragraphs.pop()
+    text = "\n\n".join(paragraphs)
+    text = re.sub(r"[ \t]+\n", "\n", re.sub(r"\n{3,}", "\n\n", text)).strip()
+    vendors = [
+        w.model_copy(update={"source_ref": renamed.get(w.source_ref.strip().strip("[]"), w.source_ref)})
+        for w in answer.web_vendors
+    ]
+    return answer.model_copy(update={"answer": text, "web_vendors": vendors})
+
+
+def _code_record(ref: str, m: "MaterialCode") -> dict[str, Any]:
+    """One of the organization's SAP codes, as the answer model sees it (only when sharing is allowed)."""
+    return {
+        "ref": ref, "code": m.code, "kind": m.kind, "short_text": m.short_text,
+        "description": m.description[:300] or None, "group": f"{m.material_group} - {m.material_group_name}",
+        "unit": m.uom or None, "details": {k: v for k, v in (m.attributes or {}).items() if v} or None,
+    }  # fmt: skip
+
+
+SPEC_LABELS = (("moc_wetted", ""), ("moc", ""), ("moc_internals", "internals "), ("size", ""), ("rating", ""),
+               ("end_connection", ""), ("actuator", ""), ("valve_type", ""), ("area_classification", ""))  # fmt: skip
+
+
+def _spec(m: "MaterialCode") -> str:
+    a = m.attributes or {}
+    return ", ".join(f"{label}{a[k]}" for k, label in SPEC_LABELS if a.get(k))
+
+
+def _code_match(ref: str, m: "MaterialCode", category_name: str | None = None) -> CodeMatch:
+    return CodeMatch(ref=ref, code=m.code, kind=m.kind, short_text=m.short_text, discipline=m.discipline,
+                     material_group=m.material_group, material_group_name=m.material_group_name, uom=m.uom,
+                     description=m.description, specification=_spec(m), category_name=category_name,
+                     attributes={k: str(v) for k, v in (m.attributes or {}).items() if v})  # fmt: skip
+
+
+def _code_text(question: str, codes: dict[str, "MaterialCode"]) -> str:
+    """The answer to a code question, written from the codes themselves (no AI): the code that was named, or the
+    closest codes with what tells them apart."""
+    if not codes:
+        return ("No SAP code in your material master matches that. Try other words (e.g. the item type, material, size "
+                "or rating), or browse the Material codes page.")  # fmt: skip
+
+    def line(ref: str, m: "MaterialCode") -> str:
+        group = m.material_group_name or m.material_group
+        bits = [b for b in (group, m.discipline if m.kind == "material" else "service", _spec(m),
+                            f"unit {m.uom}" if m.uom else "") if b]  # fmt: skip
+        return f"{m.code}: {m.short_text} ({'; '.join(bits)}) [{ref}]"
+
+    # Codes typed in the question, all found: say what each is (with its long text when there is one).
+    named = [(ref, m) for ref, m in codes.items() if m.code.upper() in question.upper()]
+    if named and len(named) == len(CODE_TOKEN.findall(question)):
+        intro = (
+            "This code is in your material master:"
+            if len(named) == 1
+            else "These codes are in your material master:"
+        )
+        text = intro + "\n" + "\n".join(f"- {line(ref, m)}" for ref, m in named)
+        only = named[0][1]
+        return text + (f"\n\nLong text: {only.description}" if len(named) == 1 and only.description else "")
+    items = list(codes.items())
+    head = f"Best match in your material master: {line(*items[0])}"
+    rest = "\n".join(f"- {line(ref, m)}" for ref, m in items[1:])
+    return head + (
+        f"\n\nOther close codes (they differ in material, size, rating or band):\n{rest}" if rest else ""
+    )
+
+
+def _with_codes(text: str, codes: dict[str, "MaterialCode"], shared: bool) -> str:
+    """A code question's answer always names the codes found: if the AI didn't cite them (or wasn't given them,
+    when the organization keeps its data out of prompts), they are listed under the text."""
+    if not codes or CODE_REF.search(text):
+        return text
+    lines = [
+        f"- {m.code}: {m.short_text}{f' ({m.uom})' if m.uom else ''} [{ref}]" for ref, m in codes.items()
+    ]
+    head = (
+        "Closest SAP codes in your material master:"
+        if shared
+        else "SAP codes in your material master that match:"
+    )
+    return (text.rstrip() + "\n\n" if text.strip() else "") + head + "\n" + "\n".join(lines)
+
+
+def _with_best_matches(text: str, refs: dict[str, VendorDetail], fits: dict[uuid.UUID, "Fit"]) -> str:
+    """When the answer names no record although some meet the request, list the best of them, so the user always
+    gets the knowledge-base result in the text, not only in the shortlist."""
+    if REF.search(text) or not refs:
+        return text
+    best = [(ref, v) for ref, v in refs.items() if not fits[v.id].missing][:8] or list(refs.items())[:5]
+    lines = []
+    for ref, v in best:
+        where = ", ".join(x for x in (v.hq_city, v.hq_country) if x)
+        lines.append(f"- {v.display_name}{f' ({where})' if where else ''} [{ref}]")
+    head = (
+        "Best matches in your records:"
+        if not fits[best[0][1].id].missing
+        else "Closest matches in your records:"
+    )
+    return (text.rstrip() + "\n\n" if text.strip() else "") + head + "\n" + "\n".join(lines)
+
+
+def _asks(intent: SearchIntent) -> bool:
+    return bool(intent.equipment_categories or intent.standards or intent.certifications or intent.countries)
+
+
+# Relevance is a similarity (a strong match is about 0.6-0.7, unrelated text about 0.4), not a percentage: within an
+# answer it is shown against the best match, so the best reads 100 and unrelated text close to 0.
+RELEVANCE_FLOOR = 0.35
+
+
+def _relative_relevance(rows: list[ShortlistRow]) -> list[ShortlistRow]:
+    values = [r.scores.relevance for r in rows if r.scores.relevance is not None]
+    if not values:
+        return rows
+    best = max(values)
+    floor = min(RELEVANCE_FLOOR, best / 2)
+    for r in rows:
+        if r.scores.relevance is not None and best > floor:
+            r.scores.relevance = round(max(0.0, min(1.0, (r.scores.relevance - floor) / (best - floor))), 3)
+    return rows
+
+
+def _squash(value: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", value.lower())
+
+
+@dataclass
+class Fit:
+    """How a vendor's approved record meets exactly what the question asked (not what the AI's searches added)."""
+
+    equipment: float | None  # 1 a product in an asked category (or under it), 0.5 only a broader one, 0 none
+    standards: float | None  # share of the asked standards and certifications on record
+    missing: list[str]  # what isn't on record, e.g. "API 610", "BB2 (only pumps in general on record)"
+
+
+def _fit(v: VendorDetail, req: SearchIntent | None, labels: dict[str, str]) -> Fit:
+    if req is None:
+        return Fit(None, None, [])
+    missing: list[str] = []
+    equipment: float | None = None
+    if req.equipment_categories:
+        have = [e.category.code for e in v.equipment]
+        exact = any(c == w or c.startswith(f"{w}.") for w in req.equipment_categories for c in have)
+        broader = [c for w in req.equipment_categories for c in have if w.startswith(f"{c}.")]
+        equipment = 1.0 if exact else 0.5 if broader else 0.0
+        wanted = " / ".join(labels.get(w, w) for w in req.equipment_categories)
+        if not exact:
+            general = labels.get(broader[0], broader[0]) if broader else ""
+            missing.append(f"{wanted} (only {general.lower()} in general on record)" if general else wanted)
+    standards: float | None = None
+    asked = [*req.standards]
+    # A certification that only restates an asked standard ("API 610" and the API_610 certificate) is the same ask.
+    asked += [
+        c
+        for c in req.certifications
+        if not any(_squash(x) and _squash(x) in _squash(c) for x in req.standards)
+    ]
+    if asked:
+        have_std = {_squash(x) for e in v.equipment for x in e.standards}
+        have_std |= {_squash(c.certification.name) for c in v.certifications}
+        have_std |= {_squash(c.certification.code) for c in v.certifications}
+        lacking = [
+            a for a in asked if not any(_squash(labels.get(a, a)) in h or _squash(a) in h for h in have_std)
+        ]
+        standards = round(1 - len(lacking) / len(asked), 3)
+        missing += [labels.get(a, a) for a in lacking]
+    return Fit(equipment, standards, missing)
+
+
 def _merge_intents(intents: list[SearchIntent]) -> SearchIntent | None:
     """One requirement from the searches run: every equipment type, standard, country... any of them asked for."""
     if not intents:
@@ -216,8 +451,10 @@ def _shortlist_row(
     req: SearchIntent | None,
     history: tuple[int, int] | None = None,
     has_history: bool = False,
+    fit: Fit | None = None,
 ) -> ShortlistRow:
     s = hit.scores if hit else None
+    fit = fit or Fit(s.equipment if s else None, s.standards_certifications if s else None, [])
     relevance = [x for x in (s.semantic, s.text) if x is not None] if s else []
     references = len(v.projects)
     fpso = sum(1 for p in v.projects if p.facility_type and "fpso" in p.facility_type.lower())
@@ -229,12 +466,7 @@ def _shortlist_row(
         flags.append("Blacklisted by your organization")
     elif avl == "not_approved":
         flags.append("Not approved on your vendor list")
-    if req and req.standards:
-        have = {x.lower().replace(" ", "") for e in v.equipment for x in e.standards}
-        have |= {c.certification.name.lower().replace(" ", "") for c in v.certifications}
-        missing = [x for x in req.standards if not any(x.lower().replace(" ", "") in h for h in have)]
-        if missing:
-            flags.append(f"{', '.join(missing)} not on record")
+    flags += [f"{m} not on record" for m in fit.missing]
     if not references:
         flags.append("No project references on record")
     if not v.certifications:
@@ -259,8 +491,8 @@ def _shortlist_row(
         avl_status=avl,
         scores=DimensionScores(
             relevance=clamp(max(relevance)) if relevance else None,
-            equipment=clamp(s.equipment) if s else None,
-            standards=clamp(s.standards_certifications) if s else None,
+            equipment=clamp(fit.equipment),
+            standards=clamp(fit.standards),
             industry=clamp(s.industries) if s else None,
             track_record=round(min(1.0, (references + fpso) / REFERENCES_FOR_FULL_SCORE), 3),
             data_quality=clamp(data_quality) or 0.0,
@@ -277,6 +509,8 @@ def _shortlist_row(
         our_projects=(history or (0, 0))[0],
         our_equipment=(history or (0, 0))[1],
         flags=flags,
+        meets_requirements=not fit.missing,
+        missing=fit.missing,
     )
 
 
@@ -329,12 +563,29 @@ class AssistantService:
         if self.sm is None or len(items) < 2:
             return [await fn(self.s, x) for x in items]
         sm, gate = self.sm, asyncio.Semaphore(PARALLEL)
+        await self._release()  # the request's own connection would sit idle meanwhile
 
         async def one(x: X) -> R:
-            async with gate, open_session(sm, self.principal.tenant_context(), self.principal.user_id) as s:
-                return await fn(s, x)
+            for attempt in (1, 2):
+                try:
+                    async with (
+                        gate,
+                        open_session(sm, self.principal.tenant_context(), self.principal.user_id) as s,
+                    ):
+                        return await fn(s, x)
+                except DBAPIError as exc:  # a dropped connection: once more on a fresh one
+                    if attempt == 2 or not exc.connection_invalidated:
+                        raise
+            raise AssertionError("unreachable")
 
         return list(await asyncio.gather(*(one(x) for x in items)))
+
+    async def _release(self) -> None:
+        """Ends the request session's read-only transaction, handing its connection back to the pool, before a long
+        wait (side-by-side look-ups, the AI answer). A connection left idle mid-transaction for minutes can be cut by
+        the network between the API and the database; the next query takes a fresh, checked one."""
+        if not (self.s.new or self.s.dirty or self.s.deleted):
+            await self.s.commit()
 
     @property
     def _call(self) -> CallContext:
@@ -389,6 +640,14 @@ class AssistantService:
             steps.append(AgentStep(key=key, label=label, detail=detail, ms=round((now - clock) * 1000)))
             clock = now
 
+        # A question only about the organization's SAP codes ("SAP code for a 12 inch ultrasonic flow meter", "What is
+        # INEBSW213161A?") is answered straight from its material master: exact, instant and free. No vendor search,
+        # no web, no AI. A question that also asks for vendors goes the whole way below.
+        if direct := await self._code_answer(req.messages[-1].content, step):
+            reply = ChatResponse(answer=direct[0], vendors=[], follow_ups=[], searched=[], steps=steps,
+                                 started_at=started_at, material_codes=direct[1])  # fmt: skip
+            return await self._save(saved, req.messages[-1].content, reply)
+
         previous: list[VendorDetail] = []
         for vid in req.context_vendor_ids:
             try:
@@ -425,6 +684,8 @@ class AssistantService:
             countries=countries,
         )
         searched = [q.strip() for q in plan.search_queries if q.strip()][:MAX_SEARCHES]
+        if not searched and plan.intent != "out_of_scope" and not plan.vendor_names and not previous:
+            searched = [question.strip()[:200]]  # the plan ran no search: look up the question as asked
 
         async def run_search(s: AsyncSession, query: str) -> SearchResponse:
             return await SearchService(s, self.principal, self.ai).search(
@@ -480,6 +741,24 @@ class AssistantService:
             details = [d for d in details if d not in off_topic]
         else:
             off_topic = []  # nothing would be left: keep them rather than answer with no vendors
+        # The requirement is what the question asked: equipment (else what the searches found), and only the
+        # standards, certifications and keywords the user wrote. Each vendor is checked against it; those that meet
+        # all of it come first (and lead the answer), the others follow as partial matches with what's missing.
+        requirement = _merge_intents(intents) or (asked if _asks(asked) else None)
+        if requirement is not None:
+            requirement = requirement.model_copy(
+                update={
+                    "equipment_categories": list(dict.fromkeys(asked.equipment_categories))
+                    or requirement.equipment_categories,
+                    "standards": list(dict.fromkeys(asked.standards)),
+                    "certifications": list(dict.fromkeys(asked.certifications)),
+                    "countries": list(dict.fromkeys(countries)),
+                    "keywords": asked.keywords,
+                }
+            )
+        labels = await self._labels(requirement)
+        fits = {d.id: _fit(d, requirement, labels) for d in details}
+        details.sort(key=lambda d: bool(fits[d.id].missing))  # stable: search order kept within each group
         refs = {f"V{i}": v for i, v in enumerate(details, start=1)}
         scope = [f"in {', '.join(countries)}"] if countries else []
         if off_topic:
@@ -504,14 +783,6 @@ class AssistantService:
         )
         # SOW 10: internal knowledge first. Equipment lines from the organization's own projects that match the request,
         # found locally; shown beside the answer, and sent to the AI only when the organization allows it.
-        requirement = _merge_intents(intents)
-        if requirement is not None:
-            requirement.countries = list(dict.fromkeys(requirement.countries + countries))
-            requirement.standards = list(dict.fromkeys(asked.standards))
-            requirement.certifications = list(dict.fromkeys(asked.certifications))
-            requirement.equipment_categories = list(
-                dict.fromkeys(asked.equipment_categories + requirement.equipment_categories)
-            )
         lines = await self._history_lines(requirement, details, our_history) if has_history else []
         hist_refs = {f"H{i}": e for i, e in enumerate(lines, start=1)}
         if has_history:
@@ -535,37 +806,89 @@ class AssistantService:
         doc_refs = {f"D{i}": d for i, d in enumerate(found_docs, start=1)}
         shared = hist_refs if controls.share_private_data else {}
         shared_docs = doc_refs if controls.share_private_data else {}
-        # The web can't know the organization's own vendor list: questions about it are answered from the records only.
-        web = plan.intent != "out_of_scope" and not own_only
+        # The organization's SAP codes, when the question asks for one ("SAP code for a 12" ultrasonic flow meter") or
+        # names one: found locally, sent to the AI only when the organization allows its own data in prompts.
+        code_question = bool(CODE_QUESTION.search(question) or CODE_TOKEN.search(question))
+        found_codes = (
+            await find_codes(self.s, self.principal.tenant_id, question)
+            if code_question and self.principal.tenant_id is not None
+            else []
+        )
+        code_refs = {f"M{i}": m for i, m in enumerate(found_codes, start=1)}
+        shared_codes = code_refs if controls.share_private_data else {}
+        if code_question:
+            step(
+                "codes",
+                "Search your SAP codes",
+                f"{len(found_codes)} matching code{'s' if len(found_codes) != 1 else ''}"
+                + ("" if controls.share_private_data or not found_codes else " (kept on the server)"),
+            )
+        # The web can't know the organization's own vendor list or its SAP codes: questions about them are answered
+        # from the organization's records only.
+        web = (
+            plan.intent != "out_of_scope"
+            and not own_only
+            and not (code_question and not VENDOR_WORDS.search(question))
+        )
         asked_for = [f"countries: {', '.join(countries)}"] if countries else []
         if own_only:
             asked_for.append(f"the organization's {'approved' if approved_only else 'own'} vendors only")
+        if code_question:
+            asked_for.append(
+                "the user asks for SAP material / service codes: answer from our SAP codes"
+                if shared_codes
+                else f"the user also asks for SAP codes: {len(found_codes)} matching codes were found in our material "
+                "master and the app lists them under your answer (they are not given to you): don't say there are none"
+            )
         asked_for.append(f"web search: {'on' if web else 'off'}")
-        answered = await self.ai.run(
-            ANSWER,
-            AssistantAnswer,
-            self._call,
-            web_search=web,
-            max_searches=WEB_SEARCHES,
-            attempts=2,
-            allowed_domains=controls.allowed_domains(),
-            conversation=conversation,
-            scope="; ".join(asked_for),
-            records=[
-                _record(ref, v, controls.share_private_data, our_history.get(v.id))
-                for ref, v in list(refs.items())[:AI_RECORDS]
-            ],
-            history=[_history_record(ref, e) for ref, e in shared.items()],
-            documents=[_document_record(ref, d) for ref, d in shared_docs.items()],
-        )
+        await self._release()
+        records = [
+            _record(ref, v, controls.share_private_data, our_history.get(v.id), fits[v.id])
+            for ref, v in list(refs.items())[:AI_RECORDS]
+        ]
+
+        async def write(with_web: bool, scope: str) -> LLMResult[AssistantAnswer]:
+            return await self.ai.run(
+                ANSWER,
+                AssistantAnswer,
+                self._call,
+                web_search=with_web,
+                max_searches=WEB_SEARCHES,
+                attempts=1 if with_web else 2,
+                allowed_domains=controls.allowed_domains(),
+                conversation=conversation,
+                scope=scope,
+                records=records,
+                history=[_history_record(ref, e) for ref, e in shared.items()],
+                documents=[_document_record(ref, d) for ref, d in shared_docs.items()],
+                codes=[_code_record(ref, m) for ref, m in shared_codes.items()],
+            )
+
+        try:
+            answered = await asyncio.wait_for(
+                write(web, "; ".join(asked_for)), ANSWER_SECONDS if web else None
+            )
+        except (TimeoutError, AIError) as exc:
+            if not web:
+                raise
+            # The web search ran long or failed: answer from the records now rather than keep the user waiting.
+            log.warning("assistant.web_answer_failed", error=str(exc)[:200])
+            web = False
+            asked_for[-1] = "web search: off"
+            answered = await write(False, "; ".join(asked_for))
         answer = answered.output
-        pages = self._web_pages(answer.web_sources, answered.citations)
+        pages, renamed = self._web_pages(answer.web_sources, answered.citations)
+        answer = _repair(answer, renamed)
         web_vendors = (
             await self._web_vendors(answer.web_vendors, pages, answered.citations, refs, countries)
             if web and plan.intent in ("find_vendors", "compare", "knowledge_question")
             else []
         )
-        text, removed = self._ground(answer.answer, refs, pages, {**shared, **shared_docs})
+        text, removed = self._ground(answer.answer, refs, pages, {**shared, **shared_docs, **shared_codes})
+        if code_question:
+            text = _with_codes(text, code_refs, shared=bool(shared_codes))
+        else:
+            text = _with_best_matches(text, refs, fits)
         cited = [r for r in dict.fromkeys(REF.findall(text)) if r in refs]
         web_cited = [pages[r] for r in dict.fromkeys(WEB_REF.findall(text)) if r in pages]
         step(
@@ -586,15 +909,32 @@ class AssistantService:
             if removed
             else "Every citation points at a record or a page the search returned",
         )
-        shortlist = [
-            _shortlist_row(ref, v, hits.get(v.id), requirement, our_history.get(v.id), has_history)
-            for ref, v in refs.items()
-        ]
+        shortlist = _relative_relevance(
+            [
+                _shortlist_row(
+                    ref, v, hits.get(v.id), requirement, our_history.get(v.id), has_history, fits[v.id]
+                )
+                for ref, v in refs.items()
+            ]
+        )
         if shortlist:
-            step("rank", "Rank the shortlist", f"{len(shortlist)} vendors scored on up to 7 dimensions")
+            full = sum(1 for r in shortlist if r.meets_requirements)
+            step(
+                "rank",
+                "Rank the shortlist",
+                f"{len(shortlist)} vendors scored: {full} meet every requirement on record"
+                + (f", {len(shortlist) - full} partial matches" if full < len(shortlist) else ""),
+            )
         reply = ChatResponse(
             answer=text,
-            web_sources=web_cited,
+            web_sources=web_cited
+            + list(
+                {
+                    w.source.url: w.source
+                    for w in web_vendors
+                    if w.source.url not in {p.url for p in web_cited}
+                }.values()
+            ),
             web_vendors=web_vendors,
             vendors=[self._cited(r, refs[r]) for r in cited],
             follow_ups=[
@@ -637,8 +977,54 @@ class AssistantService:
                 )
                 for ref, d in doc_refs.items()
             ],
+            material_codes=await self._code_matches(code_refs),
         )
         return await self._save(saved, req.messages[-1].content, reply)
+
+    async def _code_answer(
+        self, question: str, step: Callable[[str, str, str], None]
+    ) -> tuple[str, list[CodeMatch]] | None:
+        """The answer to a question only about SAP codes, from the organization's own codes, or None when the
+        question is something else (it also asks for vendors, or only looks like it names a code)."""
+        asks = bool(CODE_QUESTION.search(question))
+        names = bool(CODE_TOKEN.search(question))
+        if self.principal.tenant_id is None or not (asks or names) or VENDOR_WORDS.search(question):
+            return None
+        codes = await find_codes(self.s, self.principal.tenant_id, question)
+        if not codes and not asks:
+            return None  # a code-like word ("API610X") that isn't one of ours: an ordinary question
+        refs = {f"M{i}": m for i, m in enumerate(codes, start=1)}
+        step("codes", "Search your SAP codes", f"{len(codes)} matching code{'s' if len(codes) != 1 else ''}")
+        text = _code_text(question, refs)
+        step(
+            "answer",
+            "Answer from your SAP codes",
+            "Answered from your material master; no AI or web search used",
+        )
+        return text, await self._code_matches(refs)
+
+    async def _code_matches(self, refs: dict[str, MaterialCode]) -> list[CodeMatch]:
+        """The codes as the chat shows them: with their specification, long text and equipment category."""
+        ids = {m.category_id for m in refs.values() if m.category_id}
+        names = (
+            dict(
+                (
+                    await self.s.execute(
+                        select(EquipmentCategory.id, EquipmentCategory.name).where(
+                            EquipmentCategory.id.in_(ids)
+                        )
+                    )
+                )
+                .tuples()
+                .all()
+            )
+            if ids
+            else {}
+        )
+        return [
+            _code_match(ref, m, names.get(m.category_id) if m.category_id else None)
+            for ref, m in refs.items()
+        ]
 
     async def _history_lines(
         self,
@@ -784,7 +1170,7 @@ class AssistantService:
         out: list[WebVendor] = []
         seen: set[str] = set()
         for f in found[: WEB_VENDORS * 2]:
-            name = " ".join(f.name.split())[:200]
+            name = _clean_name(f.name)
             key = normalize_name(name)
             if len(key) < 2 or key in seen or key in shortlisted_names:
                 continue
@@ -810,6 +1196,7 @@ class AssistantService:
                     name=name,
                     website=site,
                     country=country,
+                    vendor_type=VENDOR_TYPES.get(f.vendor_type.strip().lower()),
                     supplies=" ".join(f.supplies.split())[:200],
                     fit=fit if fit in ("high", "medium", "low") else "medium",
                     source=page,
@@ -821,6 +1208,22 @@ class AssistantService:
                 break
         order = {"high": 0, "medium": 1, "low": 2}
         return sorted(out, key=lambda w: order[w.fit])
+
+    async def _labels(self, req: SearchIntent | None) -> dict[str, str]:
+        """Display names for the requirement's codes ("pumps.centrifugal.api610.bb2" -> "BB2"), and for the broader
+        categories above them, so gaps read in plain words."""
+        if req is None:
+            return {}
+        tax = await taxonomy(self.s)
+        out: dict[str, str] = {}
+        for code in req.equipment_categories:
+            parts = code.split(".")
+            for n in range(1, len(parts) + 1):
+                c = ".".join(parts[:n])
+                out[c] = tax.names.get(("equipment", c), c)
+        for code in req.certifications:
+            out[code] = tax.names.get(("certifications", code), code)
+        return out
 
     async def _equipment_words(
         self, intents: list[SearchIntent], asked: SearchIntent
@@ -870,22 +1273,37 @@ class AssistantService:
         return (row[0], row[1]) if row else None
 
     @staticmethod
-    def _web_pages(listed: list[WebPage], citations: list[Citation]) -> dict[str, WebSource]:
-        """The web pages the answer may cite: only those on a site the search actually returned."""
+    def _web_pages(
+        listed: list[WebPage], citations: list[Citation]
+    ) -> tuple[dict[str, WebSource], dict[str, str]]:
+        """The web pages the answer may cite: only those on a site the search actually returned. Refs not in the
+        W1, W2... form (the AI sometimes uses its own ids) are renumbered; the second result maps old ref -> new."""
         searched = {registrable_domain(c.url) for c in citations} - {None}
         pages: dict[str, WebSource] = {}
+        renamed: dict[str, str] = {}
+        taken = {
+            p.ref.strip().strip("[]") for p in listed if WEB_REF.fullmatch(f"[{p.ref.strip().strip('[]')}]")
+        }
+        n = 0
         for p in listed[:WEB_PAGES]:
             ref, url = p.ref.strip().strip("[]"), p.url.strip()
-            if (
-                not WEB_REF.fullmatch(f"[{ref}]")
-                or not url.startswith(("http://", "https://"))
-                or ref in pages
-            ):
+            if not url.startswith(("http://", "https://")) or registrable_domain(url) not in searched:
                 continue
-            if registrable_domain(url) in searched:
-                title = p.title.strip() or next((c.title for c in citations if c.url == url), "") or url
-                pages[ref] = WebSource(ref=ref, title=title[:200], url=url[:1000])
-        return pages
+            if not WEB_REF.fullmatch(f"[{ref}]"):
+                if not ref:
+                    continue
+                n += 1
+                while f"W{n}" in taken:
+                    n += 1
+                new = f"W{n}"
+                taken.add(new)
+                renamed[ref] = new
+                ref = new
+            if ref in pages:
+                continue
+            title = p.title.strip() or next((c.title for c in citations if c.url == url), "") or url
+            pages[ref] = WebSource(ref=ref, title=title[:200], url=url[:1000])
+        return pages, renamed
 
     @staticmethod
     def _ground(
@@ -906,5 +1324,7 @@ class AssistantService:
             removed += 1
             return ""
 
-        text = DOC_REF.sub(keep, HIST_REF.sub(keep, WEB_REF.sub(keep, REF.sub(keep, text))))
+        text = CODE_REF.sub(
+            keep, DOC_REF.sub(keep, HIST_REF.sub(keep, WEB_REF.sub(keep, REF.sub(keep, text))))
+        )
         return re.sub(r"[ \t]{2,}", " ", text).strip(), removed

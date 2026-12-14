@@ -57,10 +57,10 @@ async def test_assistant_answers_from_the_knowledge_base(
                                 {"ref": "W2", "title": "Invented", "url": "https://invented-maitest.org/"}],
                 "web_vendors": [
                     {"name": f"Nordic Pumps {tag}", "website": "https://www.nordicpumps-maitest.com", "country": "Norway",
-                     "supplies": "BB3 barrel pumps", "source_ref": "W1", "fit": "high"},
-                    {"name": "Made-up Pumps", "website": "", "country": "", "supplies": "pumps", "source_ref": "W2",
+                     "vendor_type": "OEM", "supplies": "BB3 barrel pumps", "source_ref": "W1", "fit": "high"},
+                    {"name": "Made-up Pumps", "website": "", "country": "", "vendor_type": "", "supplies": "pumps", "source_ref": "W2",
                      "fit": "low"},  # its page wasn't returned by the search: dropped
-                    {"name": f"Fjord Barrel Pumps {tag}", "website": "", "country": "NO", "supplies": "BB2 pumps",
+                    {"name": f"Fjord Barrel Pumps {tag}", "website": "", "country": "NO", "vendor_type": "maker", "supplies": "BB2 pumps",
                      "source_ref": "W1", "fit": "high"},  # already on the shortlist: dropped
                 ],
                 "follow_ups": ["Which of them hold ISO 9001?", "Do you want me to search the web for BB3 pumps?"],
@@ -90,9 +90,9 @@ async def test_assistant_answers_from_the_knowledge_base(
         assert [c.web_search for c in fake.calls if c.schema == "AssistantAnswer"] == [True]
         # Suppliers found on the web beyond the shortlist: grounded in a returned page, unscored, not shortlisted twice.
         assert [
-            (w["name"], w["country"], w["fit"], w["source"]["url"], w["known_vendor_id"])
+            (w["name"], w["country"], w["vendor_type"], w["fit"], w["source"]["url"], w["known_vendor_id"])
             for w in body["web_vendors"]
-        ] == [(f"Nordic Pumps {tag}", "NO", "high", "https://www.nordicpumps-maitest.com/bb3", None)]
+        ] == [(f"Nordic Pumps {tag}", "NO", "OEM", "high", "https://www.nordicpumps-maitest.com/bb3", None)]
         # The workspace: the requirement understood, the shortlist with per-dimension scores and gaps, the steps.
         assert body["requirement"] is not None
         row = body["shortlist"][0]
@@ -286,3 +286,93 @@ def test_vendors_without_the_asked_equipment_are_recognised() -> None:
     assert not _mentions(vendor("Stockist of pipes, fittings and valves", products=["Pipe fittings"]), words)
     assert _mentions(vendor(products=["Trunnion ball valves"]), words)
     assert _mentions(vendor("anything"), None)  # no equipment asked for: nothing to check
+
+
+def test_vendors_are_checked_against_exactly_what_was_asked() -> None:
+    """API 610 BB2 pumps: a BB2 maker with API 610 meets it; a pump maker without BB2 or API 610 is a partial match
+    that says what isn't on record."""
+    from types import SimpleNamespace
+
+    from app.modules.assistant.service import _fit
+    from app.modules.search.schemas import SearchIntent
+
+    def vendor(products: list[tuple[str, list[str]]], certs: tuple[str, ...] = ()) -> Any:
+        return SimpleNamespace(
+            equipment=[SimpleNamespace(category=SimpleNamespace(code=c), standards=s) for c, s in products],
+            certifications=[SimpleNamespace(certification=SimpleNamespace(code=x, name=x.replace("_", " "))) for x in certs],
+        )  # fmt: skip
+
+    bb2 = "pumps.centrifugal.api610.bb2"
+    labels = {"pumps": "Pumps", "pumps.centrifugal": "Centrifugal pumps", "pumps.centrifugal.api610": "API 610 pumps",
+              bb2: "BB2", "ISO_9001": "ISO 9001"}  # fmt: skip
+    req = SearchIntent(equipment_categories=[bb2], standards=["API 610"])
+
+    full = _fit(vendor([(bb2, ["API 610"])]), req, labels)
+    assert (full.equipment, full.standards, full.missing) == (1.0, 1.0, [])
+    partial = _fit(vendor([("pumps", [])]), req, labels)
+    assert (partial.equipment, partial.standards) == (0.5, 0.0)
+    assert partial.missing == ["BB2 (only pumps in general on record)", "API 610"]
+    # A certification asked for is met by the certificate; one that restates a standard isn't asked twice.
+    req2 = SearchIntent(standards=["API 610"], certifications=["ISO_9001", "API_610"])
+    assert _fit(vendor([("pumps", ["API 610"])], ("ISO_9001",)), req2, labels).missing == []
+    assert _fit(vendor([("pumps", ["API 610"])]), req2, labels).missing == ["ISO 9001"]
+    assert _fit(vendor([]), None, labels).missing == []  # nothing asked: nothing missing
+
+
+def test_relevance_reads_against_the_best_match() -> None:
+    from types import SimpleNamespace
+
+    from app.modules.assistant.service import _relative_relevance
+
+    rows: Any = [SimpleNamespace(scores=SimpleNamespace(relevance=r)) for r in (0.70, 0.66, 0.40, None)]
+    out = [r.scores.relevance for r in _relative_relevance(rows)]
+    assert out[0] == 1.0 and 0.85 < out[1] < 0.95 and out[2] < 0.2 and out[3] is None
+
+
+def test_answer_is_repaired_when_the_ai_slips() -> None:
+    """Seen with the real model: its own page ids, markdown links and output fields spilled into the answer text."""
+    from app.ai.ports import Citation
+    from app.modules.assistant.schemas import AssistantAnswer, WebPage, WebVendorFound
+    from app.modules.assistant.service import AssistantService, _clean_name, _repair
+
+    listed = [WebPage(ref="turn1search1", title="Kobelt", url="https://www.kobelt.com/classification"),
+              WebPage(ref="W1", title="ABS", url="https://www.eagle.org/type-approval")]  # fmt: skip
+    citations = [
+        Citation(url="https://www.kobelt.com/", title=""),
+        Citation(url="https://eagle.org/x", title=""),
+    ]
+    pages, renamed = AssistantService._web_pages(listed, citations)
+    assert renamed == {"turn1search1": "W2"} and set(pages) == {"W1", "W2"}
+
+    raw = AssistantAnswer(
+        answer="Kobelt holds ABS type approval [turn1search1]. ([kobelt.com](https://www.kobelt.com/c?utm_source=openai))"
+        "\n\nNotes [W1]\n\ncited_refs: [\"V1\"],\nweb_sources: [{\"ref\": \"turn1search1\"}]",
+        cited_refs=[], web_sources=listed, follow_ups=[], actions=[],
+        web_vendors=[WebVendorFound(name="Kobelt", website="", country="", vendor_type="OEM", supplies="pumps",
+                                    source_ref="turn1search1", fit="high")],
+    )  # fmt: skip
+    fixed = _repair(raw, renamed)
+    assert fixed.answer == "Kobelt holds ABS type approval [W2].\n\nNotes [W1]"
+    assert fixed.web_vendors[0].source_ref == "W2"
+    offer = raw.model_copy(
+        update={"answer": "KSB makes them [V1].\n\nIf you want, I can:\n- narrow the list"}
+    )
+    assert _repair(offer, {}).answer == "KSB makes them [V1]."
+    assert _clean_name("FS-Elliott (listed by industry directories)") == "FS-Elliott"
+    assert (
+        _clean_name("Spitzer Industries (Spitzer Engineering)") == "Spitzer Industries (Spitzer Engineering)"
+    )
+
+
+def test_answer_without_records_gets_the_best_matches() -> None:
+    from types import SimpleNamespace
+
+    from app.modules.assistant.service import Fit, _with_best_matches
+
+    a = SimpleNamespace(id=1, display_name="KSB", hq_city="Frankenthal", hq_country="DE")
+    b = SimpleNamespace(id=2, display_name="Grundfos", hq_city=None, hq_country="DK")
+    refs: Any = {"V1": a, "V2": b}
+    fits: Any = {1: Fit(1.0, None, []), 2: Fit(0.5, None, ["BB2"])}
+    out = _with_best_matches("You asked for centrifugal pumps.", refs, fits)
+    assert out.endswith("Best matches in your records:\n- KSB (Frankenthal, DE) [V1]")
+    assert _with_best_matches("KSB makes them [V1].", refs, fits) == "KSB makes them [V1]."

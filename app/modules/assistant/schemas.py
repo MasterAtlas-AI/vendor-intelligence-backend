@@ -50,6 +50,7 @@ class WebVendor(BaseModel):
     name: str
     website: str | None = None
     country: str | None = None
+    vendor_type: str | None = None  # OEM, Distributor, Stockist... when a page shows it
     supplies: str = ""  # what it makes or offers that fits the request
     fit: Literal["high", "medium", "low"] = "medium"  # the AI's own view of how well it matches; not a score
     source: WebSource  # the page that shows it
@@ -71,7 +72,9 @@ class ChatAction(BaseModel):
 class AgentStep(BaseModel):
     """One step the assistant took for a message, shown as the agent's plan and in the activity log."""
 
-    key: Literal["understand", "search_kb", "load_records", "history", "documents", "answer", "check", "rank"]
+    key: Literal[
+        "understand", "search_kb", "load_records", "history", "documents", "codes", "answer", "check", "rank"
+    ]
     label: str
     detail: str
     ms: int
@@ -111,6 +114,27 @@ class ShortlistRow(BaseModel):
     )
     our_equipment: int = 0
     flags: list[str]  # gaps worth checking ("No project references on record")
+    # Whether its record shows everything the question asked for (equipment, standards, certifications); if not, what
+    # isn't on record. Partial matches are listed apart: the gap may be missing data rather than a real lack.
+    meets_requirements: bool = True
+    missing: list[str] = Field(default_factory=list)
+
+
+class CodeMatch(BaseModel):
+    """One of the organization's SAP material / service codes that matches the question, cited as [M1], [M2]..."""
+
+    ref: str
+    code: str
+    kind: str  # material | service
+    short_text: str
+    discipline: str
+    material_group: str
+    material_group_name: str
+    uom: str
+    description: str = ""  # SAP long text
+    specification: str = ""  # material, size, rating, end connection... in a few words
+    category_name: str | None = None  # the MasterAtlas equipment category
+    attributes: dict[str, str] = Field(default_factory=dict)
 
 
 class DocumentMatch(BaseModel):
@@ -169,7 +193,10 @@ class ChatResponse(BaseModel):
     history_matches: list[HistoryMatch] = Field(
         default_factory=list
     )  # the organization's own matching equipment
-    document_matches: list[DocumentMatch] = Field(default_factory=list)  # and its matching project documents
+    document_matches: list[DocumentMatch] = Field(default_factory=list)
+    material_codes: list[CodeMatch] = Field(
+        default_factory=list
+    )  # its SAP codes the answer may cite  # and its matching project documents
 
 
 # ---------------------------------------------------------------- saved chats
@@ -228,6 +255,7 @@ class WebVendorFound(BaseModel):
     name: str
     website: str  # its own homepage, else empty
     country: str  # where it is based, else empty
+    vendor_type: str  # OEM | Distributor | Stockist | Trader | Fabricator | System integrator | EPC | Service provider, or empty
     supplies: str  # what it makes or offers that fits the request (a few words)
     source_ref: str  # the W ref (from web_sources) of a page that shows it
     fit: str  # high | medium | low

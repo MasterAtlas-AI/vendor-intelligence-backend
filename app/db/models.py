@@ -17,6 +17,7 @@ from app.modules.equipment.models import (
 )
 from app.modules.imports.models import ImportRow, Upload
 from app.modules.jobs.models import Job
+from app.modules.materials.models import MaterialCode
 from app.modules.projects.models import Project, ProjectMember, ProjectVendor, Scorecard, ScorecardTemplate
 from app.modules.proposals.models import ApprovalHistory, KnowledgeProposal, ProposalItem
 from app.modules.reports.models import Report
@@ -58,6 +59,7 @@ __all__ = [
     "Job",
     "KnowledgeNote",
     "KnowledgeProposal",
+    "MaterialCode",
     "MelRow",
     "Permission",
     "ProcurementRecord",

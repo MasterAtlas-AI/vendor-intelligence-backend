@@ -173,5 +173,94 @@ def extract_attributes() -> None:
     typer.echo(f"Structured attributes updated on {changed} of {total} products.")
 
 
+async def _match_spe_groups(apply: bool, archive_project: str | None, report_path: str) -> str:
+    import openpyxl
+
+    from app.modules.equipment.spe_rematch import rematch
+
+    engine = build_engine(get_settings(), null_pool=True)
+    try:
+        async with open_session(build_sessionmaker(engine), TenantContext.platform()) as s:
+            report = await rematch(s, apply=apply, archive_project=archive_project)
+    finally:
+        await engine.dispose()
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Lines"
+    ws.append(["Project", "Tag", "Name", "Service", "Current category", "SPE material group (SAP)", "Discipline",
+               "Proposed category", "Action"])  # fmt: skip
+    for r in sorted(
+        report.lines, key=lambda r: ("fix fill refine keep none".split().index(r.action), r.project, r.tag)
+    ):
+        ws.append(
+            [r.project, r.tag, r.name, r.service, r.current, r.group, r.discipline, r.proposed, r.action]
+        )
+    rep = wb.create_sheet("Repeats")
+    rep.append(["Project", "Tag", "Name", "Service", "Times"])
+    for row in report.repeats:
+        rep.append(list(row))
+    summary = wb.create_sheet("Summary", 0)
+    c = report.counts
+    summary.append(["Mode", "APPLIED" if apply else "DRY RUN (nothing changed)"])
+    for k in ("fill", "refine", "fix", "keep", "none"):
+        summary.append([k, c[k]])
+    summary.append(["repeated line groups", len(report.repeats)])
+    if report.archived_project:
+        summary.append([f"project archived: {report.archived_project[0]}", report.archived_project[1]])
+    wb.save(report_path)
+    return ", ".join(f"{k} {c[k]}" for k in ("fill", "refine", "fix", "keep", "none"))
+
+
+@cli.command("match-spe-groups")
+def match_spe_groups(
+    apply: bool = typer.Option(
+        False, help="Write the changes (default: a dry run that only writes the report)"
+    ),
+    archive_project: str = typer.Option(None, help="Also archive this project and its lines, e.g. 'Testing'"),
+    report: str = typer.Option("spe_material_groups_report.xlsx", help="Report workbook to write"),
+) -> None:
+    """Match SPE's equipment lines to SPE's SAP material groups and fix their categories (see spe_rematch)."""
+    typer.echo(asyncio.run(_match_spe_groups(apply, archive_project, report)) + f" -> {report}")
+
+
+async def _load_spe_material_codes(folder: str, apply: bool) -> str:
+    from collections import Counter
+    from pathlib import Path
+
+    from app.modules.equipment.spe_material_groups import TENANT_SLUG
+    from app.modules.materials.service import load_codes
+    from app.modules.materials.spe_import import read_spe_codes
+    from app.modules.tenants.models import Tenant
+
+    codes, files = read_spe_codes(Path(folder))
+    by = Counter(c.discipline for c in codes)
+    text = f"{len(codes)} codes from {len(files)} files: " + ", ".join(
+        f"{k} {v}" for k, v in by.most_common()
+    )
+    if not apply:
+        return text + " (dry run: nothing written)"
+    engine = build_engine(get_settings(), null_pool=True)
+    try:
+        async with open_session(build_sessionmaker(engine), TenantContext.platform()) as s:
+            tenant = await s.scalar(select(Tenant).where(Tenant.slug == TENANT_SLUG))
+            if tenant is None:
+                raise typer.BadParameter(f"tenant {TENANT_SLUG!r} not found")
+            before, after = await load_codes(s, tenant.id, codes, files)
+    finally:
+        await engine.dispose()
+    return text + f" -> loaded for {TENANT_SLUG} (was {before}, now {after})"
+
+
+@cli.command("load-spe-material-codes")
+def load_spe_material_codes(
+    folder: str = typer.Argument(
+        ..., help="Folder with SPE's code sheets (Material Template - SPOG - *, ...)"
+    ),
+    apply: bool = typer.Option(False, help="Write them (default: a dry run that only reads the sheets)"),
+) -> None:
+    """Load SPE's SAP material and service codes from its Excel code sheets (replaces SPE's current codes)."""
+    typer.echo(asyncio.run(_load_spe_material_codes(folder, apply)))
+
+
 if __name__ == "__main__":
     cli()

@@ -42,14 +42,14 @@ class Settings(BaseSettings):
     # AI (Phase 3). With no OPENAI_API_KEY the AI features report "not configured" instead of failing at startup.
     ai_provider: Literal["openai", "disabled"] = "openai"
     openai_api_key: SecretStr | None = None
-    openai_model: str = "gpt-5-mini"
+    openai_model: str = "gpt-5.4-mini"  # gpt-5-mini was retired by OpenAI in December 2026
     openai_base_url: str | None = None  # e.g. an Azure OpenAI or proxy endpoint
     openai_timeout_seconds: float = 180.0
     ai_max_retries: int = 3  # for rate limits, timeouts and 5xx; other errors fail at once
     # Prices used for cost metering, in US$. Check them against the provider's price list for `openai_model`.
-    ai_price_input_per_mtok: float = 0.25
-    ai_price_cached_input_per_mtok: float = 0.025
-    ai_price_output_per_mtok: float = 2.00
+    ai_price_input_per_mtok: float = 0.75
+    ai_price_cached_input_per_mtok: float = 0.075
+    ai_price_output_per_mtok: float = 4.50
     ai_price_per_web_search: float = 0.01
     ai_enrich_parallel: int = 10  # look-ups running at once in a whole-knowledge-base AI run
     # Embeddings (Phase 4 search). The dimension is fixed by the vendor_embeddings column (migration 0014).
