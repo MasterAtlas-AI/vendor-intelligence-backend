@@ -256,6 +256,9 @@ def read_mel(data: bytes, filename: str, max_rows: int) -> Workbook:
     return read_spreadsheet(data, filename, max_rows=max_rows)
 
 
+MIN_SHORT_FORM = 5  # letters a short vendor name needs before it may stand for a longer one
+
+
 class _Matcher:
     """Vendor and taxonomy matching for one import (each distinct name is looked up once)."""
 
@@ -293,8 +296,30 @@ class _Matcher:
             )
             if vid:
                 found = (vid, "similar")
+        if vid is None and (vid := await self._by_first_words(key)):
+            found = (vid, "similar")
         self.vendors[key] = found
         return found
+
+    async def _by_first_words(self, key: str) -> uuid.UUID | None:
+        """The one vendor whose name starts with the MEL's short form, as whole words: "Polarmarine" is
+        "Polarmarine Scandinavia AB", "De Nora" is "De Nora Water Technologies". Short or shared forms ("RIC",
+        "SPX": several vendors) match nothing; a person confirms those."""
+        if len(key.replace(" ", "")) < MIN_SHORT_FORM:
+            return None
+        like = f"{key} %"
+        active = Vendor.status == VendorStatus.ACTIVE
+        ids = set(
+            await self.s.scalars(
+                select(Vendor.id)
+                .outerjoin(VendorAlias, VendorAlias.vendor_id == Vendor.id)
+                .where(
+                    active, or_(Vendor.normalized_name.like(like), VendorAlias.normalized_alias.like(like))
+                )
+                .limit(2)
+            )
+        )
+        return ids.pop() if len(ids) == 1 else None
 
 
 def technical_status(text: str) -> str | None:

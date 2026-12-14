@@ -53,6 +53,8 @@ from app.modules.equipment.schemas import (
     ProcurementWrite,
     ProjectEquipmentRead,
     ProjectRef,
+    ProjectSupplier,
+    ProjectSupplierLine,
     SavedSearchWrite,
     SimilarMatch,
     SimilarRequest,
@@ -859,6 +861,67 @@ class EquipmentService:
             technically_rejected=int(po[6] or 0),
             notes=notes[:20],
         )
+
+    async def project_suppliers(self, project_id: uuid.UUID) -> list[ProjectSupplier]:
+        """Who supplied a project's equipment: every vendor and manufacturer on its lines, linked to their records
+        where the names are, with the equipment each supplied. The biggest supplier first."""
+        self._need(P.EQUIPMENT_READ)
+        await self._project(project_id)
+        rows = (
+            await self.s.execute(
+                select(ProjectEquipment, EquipmentCategory.name)
+                .outerjoin(EquipmentCategory, EquipmentCategory.id == ProjectEquipment.category_id)
+                .where(ProjectEquipment.project_id == project_id, ProjectEquipment.verification != "archived")
+                .order_by(ProjectEquipment.tag, ProjectEquipment.name)
+            )
+        ).all()
+        groups: dict[str, dict[str, Any]] = {}
+        for e, category in rows:
+            seen: set[str] = set()
+            for role, vid, written in (("vendor", e.vendor_id, e.vendor_name), ("manufacturer", e.manufacturer_id, e.manufacturer_name)):  # fmt: skip
+                written = (written or "").strip()
+                if vid is None and not written:
+                    continue
+                key = str(vid) if vid else "name:" + re.sub(r"[^a-z0-9]+", " ", written.lower()).strip()
+                g = groups.setdefault(key, {"vendor_id": vid, "written": [], "roles": [], "lines": []})
+                if written and written not in g["written"]:
+                    g["written"].append(written)
+                if role not in g["roles"]:
+                    g["roles"].append(role)
+                if key not in seen:  # a line whose vendor and maker are the same company counts once
+                    seen.add(key)
+                    g["lines"].append((e, category))
+        ids = [g["vendor_id"] for g in groups.values() if g["vendor_id"]]
+        vendors = (
+            {v.id: v for v in await self.s.scalars(select(Vendor).where(Vendor.id.in_(ids)))} if ids else {}
+        )
+        out: list[ProjectSupplier] = []
+        for g in groups.values():
+            v = vendors.get(g["vendor_id"]) if g["vendor_id"] else None
+            cats: dict[str, int] = defaultdict(int)
+            for _, category in g["lines"]:
+                if category:
+                    cats[category] += 1
+            out.append(
+                ProjectSupplier(
+                    vendor_id=v.id if v else None,
+                    name=v.display_name if v else g["written"][0],
+                    names_on_list=g["written"],
+                    country=v.hq_country if v else None,
+                    roles=g["roles"],
+                    lines=len(g["lines"]),
+                    quantity=sum(max(e.quantity or 1, 1) for e, _ in g["lines"]),
+                    categories=[c for c, _ in sorted(cats.items(), key=lambda kv: -kv[1])][:3],
+                    equipment=[
+                        ProjectSupplierLine(
+                            id=e.id, tag=e.tag, name=e.name, category_name=category, quantity=e.quantity or 1
+                        )
+                        for e, category in g["lines"][:50]
+                    ],
+                )
+            )
+        out.sort(key=lambda x: (-x.lines, x.name.lower()))
+        return out
 
     async def history_counts(self, vendor_ids: list[uuid.UUID]) -> dict[uuid.UUID, tuple[int, int]]:
         """vendor -> (organization projects it was used on, equipment lines) for many vendors at once."""

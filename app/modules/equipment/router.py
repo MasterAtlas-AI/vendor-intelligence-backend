@@ -31,6 +31,7 @@ from app.modules.equipment.schemas import (
     ProcurementRead,
     ProcurementWrite,
     ProjectEquipmentRead,
+    ProjectSupplier,
     SavedSearchRead,
     SavedSearchWrite,
     SimilarRequest,
@@ -232,6 +233,12 @@ async def create_note(body: NoteWrite, _: Reader, svc: Svc) -> NoteRead:
 @router.delete("/knowledge-notes/{note_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_note(note_id: uuid.UUID, _: Reader, svc: Svc) -> None:
     await svc.delete_note(note_id)
+
+
+@router.get("/projects/{project_id}/suppliers", response_model=list[ProjectSupplier])
+async def project_suppliers(project_id: uuid.UUID, _: Reader, svc: Svc) -> list[ProjectSupplier]:
+    """Vendors and manufacturers on the project's equipment list, with the equipment each supplied."""
+    return await svc.project_suppliers(project_id)
 
 
 @router.get("/vendors/{vendor_id}/history", response_model=VendorHistory)

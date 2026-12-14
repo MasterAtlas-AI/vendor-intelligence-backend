@@ -376,3 +376,35 @@ def test_answer_without_records_gets_the_best_matches() -> None:
     out = _with_best_matches("You asked for centrifugal pumps.", refs, fits)
     assert out.endswith("Best matches in your records:\n- KSB (Frankenthal, DE) [V1]")
     assert _with_best_matches("KSB makes them [V1].", refs, fits) == "KSB makes them [V1]."
+
+
+async def test_question_about_a_vendor_lists_only_that_vendor(
+    client: AsyncClient, factory: Factory, container: Container
+) -> None:
+    """ "Sulzer certifications" is about Sulzer: its own records (the group's companies too), not a shortlist from
+    searching "certifications" across every vendor."""
+    tag = uuid.uuid4().hex[:6]
+    main = await _vendor(container, f"Quillon{tag}", "CH", [_eq("pumps.centrifugal", "Process pumps")])
+    branch = await _vendor(container, f"Quillon{tag} Pumps India", "IN", [_eq("pumps.centrifugal", "Pumps")])
+    other = await _vendor(
+        container, f"Ravelin Certified Pumps {tag}", "NO", [_eq("pumps.centrifugal", "Pumps")]
+    )
+
+    fake = FakeProvider(usage=Usage(model="fake-model", input_tokens=100, output_tokens=50))
+    fake.on(AssistantPlan, lambda _: {"intent": "vendor_details", "search_queries": [f"Quillon{tag} certifications",
+                                      f"certified pumps {tag}"], "vendor_names": [f"Quillon{tag}"],
+                                      "my_vendors_only": False})  # fmt: skip
+    fake.on(AssistantAnswer, lambda _: {"answer": "No certifications on record [V1].", "cited_refs": ["V1"],
+                                        "web_sources": [], "web_vendors": [], "follow_ups": [], "actions": []})  # fmt: skip
+    previous, container.ai.provider = container.ai.provider, fake
+    try:
+        user = await factory.user(await factory.tenant(), ["engineer"])
+        r = await client.post(f"{API}/assistant/chat", headers=user.headers,
+                              json={"messages": [{"role": "user", "content": f"Quillon{tag} certifications"}]})  # fmt: skip
+        assert r.status_code == 200, r.text
+        body = r.json()
+        ids = [row["vendor_id"] for row in body["shortlist"]]
+        assert ids[:2] == [str(main), str(branch)] and str(other) not in ids
+        assert body["searched"] == []  # looked the vendor up; no shortlist search
+    finally:
+        container.ai.provider = previous

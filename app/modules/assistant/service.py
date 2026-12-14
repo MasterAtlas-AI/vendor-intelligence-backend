@@ -77,6 +77,7 @@ log = structlog.get_logger(__name__)
 
 MAX_SEARCHES = 5  # knowledge-base searches per question
 MAX_NAMED = 5
+MAX_FAMILY = 12  # records of one named vendor shown (its group's companies and country branches)
 HITS_PER_SEARCH = 50  # every match a search returns (the search's own maximum)
 MAX_RECORDS = 99  # every matched vendor is loaded and scored (refs run V1..V99)
 AI_RECORDS = 25  # the best-matching of them are sent to the AI in full; the rest are scored in the app only
@@ -591,6 +592,29 @@ class AssistantService:
     def _call(self) -> CallContext:
         return CallContext(self.principal.tenant_id, self.principal.user_id)
 
+    async def _vendor_family(self, names: list[str]) -> list[uuid.UUID]:
+        """Every active vendor record carrying a named vendor's name ("Sulzer" -> Sulzer, Sulzer Pump, Sulzer
+        Pumps India...), the best match first; falls back to the closest single match."""
+        ids: list[uuid.UUID] = []
+        for name in names[:MAX_NAMED]:
+            name = name.strip()
+            if len(name) < 3:
+                continue
+            ids += [
+                v
+                for v in await self.s.scalars(
+                    select(Vendor.id)
+                    .where(
+                        Vendor.status == VendorStatus.ACTIVE,
+                        func.lower(Vendor.display_name).contains(name.lower()),
+                    )
+                    .order_by(func.length(Vendor.display_name))
+                    .limit(MAX_FAMILY)
+                )
+                if v not in ids
+            ]
+        return ids or await self._vendors_named(names)
+
     async def _vendors_named(self, names: list[str]) -> list[uuid.UUID]:
         ids: list[uuid.UUID] = []
         for name in names[:MAX_NAMED]:
@@ -684,6 +708,18 @@ class AssistantService:
             countries=countries,
         )
         searched = [q.strip() for q in plan.search_queries if q.strip()][:MAX_SEARCHES]
+        # A question about a vendor itself ("Sulzer certifications", "Does KSB hold API 610?"): the answer is about
+        # that vendor and its own records (the group's other companies too), not a shortlist from searching the
+        # rest of the words. A question that also names equipment, services or places still searches.
+        about_vendor = bool(plan.vendor_names) and (
+            plan.intent in ("vendor_details", "compare")
+            or not (asked.equipment_categories or asked.service_categories or asked.industries or countries)
+        )
+        if about_vendor and (family := await self._vendor_family(plan.vendor_names)):
+            ordered = list(dict.fromkeys([v.id for v in previous if v.id in family] + family))
+            searched = []
+            step("search_kb", "Look up the vendor", f"{len(family)} record{'s' if len(family) != 1 else ''} "
+                 f"for {', '.join(plan.vendor_names[:MAX_NAMED])}; no shortlist search")  # fmt: skip
         if not searched and plan.intent != "out_of_scope" and not plan.vendor_names and not previous:
             searched = [question.strip()[:200]]  # the plan ran no search: look up the question as asked
 

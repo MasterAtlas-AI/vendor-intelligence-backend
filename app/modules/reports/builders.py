@@ -323,6 +323,9 @@ async def rfq_summary(s: AsyncSession, tenant_id: uuid.UUID, params: dict[str, A
         ):
             scores[card.vendor_id] = card.total_score
     order = {"awarded": 0, "quoted": 1, "lost": 2, "invited": 3, "shortlisted": 4, "declined": 5}
+    prices = (
+        params.get("show_prices", True) is not False
+    )  # off when the person asking has no commercial access
     rows = []
     for link in sorted(links, key=lambda x: (order.get(x.status, 9), x.quote_amount or Decimal("1e18"))):
         v = vendors.get(link.vendor_id)
@@ -331,7 +334,7 @@ async def rfq_summary(s: AsyncSession, tenant_id: uuid.UUID, params: dict[str, A
                 v.display_name if v else "",
                 v.hq_country if v else "",
                 link.status,
-                "" if link.quote_amount is None else f"{link.quote_amount:,.2f}",
+                "" if link.quote_amount is None else (f"{link.quote_amount:,.2f}" if prices else "hidden"),
                 link.currency,
                 "" if link.lead_time_weeks is None else str(link.lead_time_weeks),
                 "" if scores.get(link.vendor_id) is None else f"{float(scores[link.vendor_id] or 0):.0f}",
@@ -349,7 +352,7 @@ async def rfq_summary(s: AsyncSession, tenant_id: uuid.UUID, params: dict[str, A
         ("Awarded to", awarded or "-"),
         ("Quotes received", str(len(quoted))),
     ]
-    if len(quoted) > 1:
+    if len(quoted) > 1 and prices:
         facts.append(("Quote range", f"{min(quoted):,.2f} - {max(quoted):,.2f}"))
     return ReportData(
         title=f"RFQ summary: {rfq.title}",

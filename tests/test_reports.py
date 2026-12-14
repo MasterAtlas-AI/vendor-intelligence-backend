@@ -90,6 +90,20 @@ async def test_reports(client: AsyncClient, factory: Factory, container: Contain
                 )
                 assert expected in cells, (report_type, params)
 
+    # Engineering has no commercial access: its RFQ summary shows that quotes arrived, not their prices, and it
+    # can't download a summary someone with commercial access made.
+    engineer = await factory.user(tenant, ["engineer"])
+    priced = (await client.get(f"{API}/reports", headers=admin.headers)).json()
+    priced_id = next(r["id"] for r in priced if r["report_type"] == "rfq_summary" and r["format"] == "xlsx")
+    assert (await client.get(f"{API}/reports/{priced_id}/download", headers=engineer.headers)).status_code == 403
+    own = await _generate(client, container, engineer, {"report_type": "rfq_summary", "format": "xlsx",
+                                                         "parameters": {"rfq_id": rfq["id"], "show_prices": True}})  # fmt: skip
+    assert own["parameters"]["show_prices"] is False  # set from who asks, not from the request
+    wb = load_workbook(io.BytesIO((await client.get(f"{API}/reports/{own['id']}/download",
+                                                    headers=engineer.headers)).content))  # fmt: skip
+    cells = " ".join(str(c.value) for ws in wb.worksheets for row in ws.iter_rows() for c in row if c.value)
+    assert "1,000.00" not in cells and "hidden" in cells
+
     scan = await _generate(client, container, admin, {"report_type": "market_scan", "format": "xlsx",
                                                        "parameters": {"equipment_category": "valves"}})  # fmt: skip
     wb = load_workbook(io.BytesIO((await client.get(f"{API}/reports/{scan['id']}/download",

@@ -12,6 +12,7 @@ from sqlalchemy.orm import undefer
 
 from app.core.exceptions import AppError, Forbidden, NotFound
 from app.domain.enums import JobType
+from app.domain.permissions import P
 from app.domain.principal import Principal
 from app.modules.jobs.service import JobService
 from app.modules.reports.builders import BUILDERS, TITLES
@@ -24,6 +25,15 @@ CONTENT_TYPES = {
     "pdf": "application/pdf",
     "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 }
+
+
+PRICES = "show_prices"
+PRICED_REPORTS = frozenset({"rfq_summary"})
+
+
+def shows_prices(report: Report) -> bool:
+    """A report made with quoted prices in it (reports made before this rule count as priced)."""
+    return report.report_type in PRICED_REPORTS and (report.parameters or {}).get(PRICES, True) is not False
 
 
 def filename_for(title: str, fmt: str) -> str:
@@ -41,6 +51,10 @@ class ReportService:
         self.notify = notify
 
     async def request(self, report_type: str, fmt: str, parameters: dict[str, Any]) -> Report:
+        # Whether the report may show prices is set here from who asks, never taken from the request.
+        parameters = {k: v for k, v in parameters.items() if k != PRICES}
+        if report_type in PRICED_REPORTS:
+            parameters[PRICES] = self.principal.has(P.COMMERCIAL_READ)
         report = Report(
             tenant_id=self.tenant_id,
             user_id=self.principal.user_id,
@@ -69,6 +83,8 @@ class ReportService:
         report = await self.s.scalar(stmt)
         if report is None:
             raise NotFound("Report not found")
+        if with_data and shows_prices(report) and not self.principal.has(P.COMMERCIAL_READ):
+            raise Forbidden("This report shows quoted prices, which need access to commercial data")
         return report
 
 

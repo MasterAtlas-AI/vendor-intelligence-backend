@@ -55,15 +55,22 @@ async def test_rfq_lifecycle(client: AsyncClient, factory: Factory, container: C
                                 headers=engineer.headers)).json()  # fmt: skip
     assert issued["status"] == "issued" and issued["vendor_counts"] == {"invited": 2}
 
-    # Late addition joins as invited; quotes record amount, currency and lead time.
+    # Late addition joins as invited; quotes record amount, currency and lead time. Prices are commercial data:
+    # Engineering can't enter them, only that a quote arrived and its lead time.
     await client.post(f"{API}/rfqs/{rid}/vendors", json={"vendor_id": str(gamma)}, headers=engineer.headers)
-    await client.patch(f"{API}/rfqs/{rid}/vendors/{alpha}", headers=engineer.headers,
+    priced = await client.patch(f"{API}/rfqs/{rid}/vendors/{alpha}", headers=engineer.headers,
+                                json={"quote_amount": "125000.00", "currency": "usd"})  # fmt: skip
+    assert priced.status_code == 403
+    await client.patch(f"{API}/rfqs/{rid}/vendors/{alpha}", headers=manager.headers,
                        json={"quote_amount": "125000.00", "currency": "usd", "lead_time_weeks": 20})  # fmt: skip
-    await client.patch(f"{API}/rfqs/{rid}/vendors/{beta}", headers=engineer.headers,
+    await client.patch(f"{API}/rfqs/{rid}/vendors/{beta}", headers=manager.headers,
                        json={"quote_amount": "131500.50", "currency": "USD", "lead_time_weeks": 16})  # fmt: skip
     vendors = (await client.patch(f"{API}/rfqs/{rid}/vendors/{gamma}", json={"status": "declined"},
                                   headers=engineer.headers)).json()  # fmt: skip
+    assert {v["quote_amount"] for v in vendors} == {None}  # the engineer sees no prices
+    vendors = (await client.get(f"{API}/rfqs/{rid}/vendors", headers=manager.headers)).json()
     by_id = {v["vendor"]["id"]: v for v in vendors}
+    assert by_id[str(alpha)]["quote_amount"] == "125000.00"  # the manager does
     assert by_id[str(alpha)]["status"] == "quoted" and by_id[str(alpha)]["currency"] == "USD"
     assert by_id[str(alpha)]["quote_received_at"] is not None and by_id[str(gamma)]["status"] == "declined"
     assert by_id[str(beta)]["score"] == "90.00"  # its project scorecard

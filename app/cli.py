@@ -211,6 +211,32 @@ async def _match_spe_groups(apply: bool, archive_project: str | None, report_pat
     return ", ".join(f"{k} {c[k]}" for k in ("fill", "refine", "fix", "keep", "none"))
 
 
+async def _relink_vendors(tenant: str, apply: bool) -> str:
+    from app.modules.equipment.relink import relink
+
+    engine = build_engine(get_settings(), null_pool=True)
+    try:
+        async with open_session(build_sessionmaker(engine), TenantContext.platform()) as s:
+            report = await relink(s, tenant, apply=apply)
+    finally:
+        await engine.dispose()
+    out = [f"{'Linked' if apply else 'Would link'} {report.lines} lines ({len(report.links)} names):"]
+    out += [f"  {x.lines:4}  {x.role:12} {x.name!r} -> {x.vendor} [{x.how}]" for x in report.links]
+    top = sorted(report.unmatched.items(), key=lambda kv: -kv[1])
+    out.append(f"No vendor record for {sum(report.unmatched.values())} lines ({len(top)} names), e.g. "
+               + ", ".join(f"{n} ({c})" for n, c in top[:15]))  # fmt: skip
+    return "\n".join(out)
+
+
+@cli.command("relink-equipment-vendors")
+def relink_equipment_vendors(
+    tenant: str = typer.Option("spog", help="Organization slug"),
+    apply: bool = typer.Option(False, help="Write the links (default: a dry run that only lists them)"),
+) -> None:
+    """Link equipment lines to vendor records by the vendor / manufacturer name on them (missing links only)."""
+    typer.echo(asyncio.run(_relink_vendors(tenant, apply)))
+
+
 @cli.command("match-spe-groups")
 def match_spe_groups(
     apply: bool = typer.Option(

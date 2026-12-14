@@ -275,11 +275,14 @@ class RfqService:
             ):
                 cards[card.vendor_id] = card
         order = {"awarded": 0, "quoted": 1, "invited": 2, "shortlisted": 3, "lost": 4, "declined": 5}
+        prices = self.principal.has(
+            P.COMMERCIAL_READ
+        )  # quoted prices are commercial data: hidden from Engineering
         rows = [
             RfqVendorRead(
                 vendor=by_id[link.vendor_id],
                 status=link.status,
-                quote_amount=link.quote_amount,
+                quote_amount=link.quote_amount if prices else None,
                 currency=link.currency,
                 lead_time_weeks=link.lead_time_weeks,
                 quote_received_at=link.quote_received_at,
@@ -522,6 +525,8 @@ class RfqService:
         if link is None:
             raise NotFound("This vendor isn't on the RFQ")
         changes = body.model_dump(exclude_unset=True)
+        if "quote_amount" in changes and not self.principal.has(P.COMMERCIAL_READ):
+            raise Forbidden("Recording a quoted price needs access to commercial data")
         if changes.get("status") in ("quoted", "declined") and rfq.status == "draft":
             raise Conflict("Issue the RFQ before recording quotes")
         if changes.get("quote_amount") is not None and link.status not in ("quoted",):

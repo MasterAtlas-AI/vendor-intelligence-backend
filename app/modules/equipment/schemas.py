@@ -469,3 +469,26 @@ class CategoryNode(BaseModel):
     vendor_count: int  # vendors in the shared knowledge base with a product in this category (or under it)
     equipment_count: int  # the organization's own equipment lines in this category (or under it)
     children: list["CategoryNode"] = Field(default_factory=list)
+
+
+class ProjectSupplierLine(BaseModel):
+    id: uuid.UUID
+    tag: str
+    name: str
+    category_name: str | None
+    quantity: int
+
+
+class ProjectSupplier(BaseModel):
+    """A vendor or manufacturer on a project's equipment list, with the equipment it supplied (SPE: "the project
+    view should list vendors used on that project, then the equipment bought from each vendor")."""
+
+    vendor_id: uuid.UUID | None  # its record in the knowledge base, when the name is linked to one
+    name: str  # the record's name, else the name as written on the MEL
+    names_on_list: list[str]  # how the MEL writes it ("Polarmarine")
+    country: str | None
+    roles: list[str]  # vendor | manufacturer
+    lines: int
+    quantity: int
+    categories: list[str]  # the commonest equipment categories it supplied
+    equipment: list[ProjectSupplierLine]  # the lines, at most 50
