@@ -143,6 +143,9 @@ API_KEY_ALLOWED_SCOPES: frozenset[P] = frozenset(
         # has no user, so without this every job is hidden from it. It reads all of the organization's jobs and its audit
         # log, so the key must be kept secret (it is readable in that portal's browser bundle).
         P.AUDIT_READ,
+        # Lets the Valvesheet portal score a vendor on a project (create a draft scorecard, rate each criterion, finalise).
+        # The organization's own scorecards only; it does not reach the shared knowledge base.
+        P.SCORECARD_MANAGE,
     }
 )
 
