@@ -28,6 +28,7 @@ from app.modules.equipment.schemas import (
     NoteKind,
     NoteRead,
     NoteWrite,
+    ProcurementPage,
     ProcurementRead,
     ProcurementWrite,
     ProjectEquipmentRead,
@@ -193,6 +194,31 @@ async def list_procurement(
 ) -> list[ProcurementRead]:
     """Purchase orders and deliveries. Amounts appear only with commercial:read."""
     return await svc.procurement(vendor_id, project_id, equipment_id)
+
+
+@router.get("/procurement-records/page", response_model=ProcurementPage)
+async def page_procurement(
+    _: Reader,
+    svc: Svc,
+    project_id: uuid.UUID | None = None,
+    vendor_id: uuid.UUID | None = None,
+    equipment_id: uuid.UUID | None = None,
+    q: Annotated[str, Query(max_length=200)] = "",
+    with_equipment: bool = False,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> ProcurementPage:
+    """Purchase orders a page at a time, with the total and a text search. Amounts appear only with
+    commercial:read."""
+    return await svc.procurement_page(
+        project_id=project_id,
+        vendor_id=vendor_id,
+        equipment_id=equipment_id,
+        q=q.strip(),
+        with_equipment=with_equipment,
+        limit=limit,
+        offset=offset,
+    )
 
 
 @router.post("/procurement-records", response_model=ProcurementRead, status_code=status.HTTP_201_CREATED)

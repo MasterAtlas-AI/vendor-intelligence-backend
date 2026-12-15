@@ -118,3 +118,45 @@ async def test_lead_time_and_cost_benchmarks(client: AsyncClient, factory: Facto
     by_vendor = (await client.get(f"{API}/equipment/benchmarks", headers=viewer.headers,
                                   params={"group_by": "vendor"})).json()  # fmt: skip
     assert [b["label"] for b in by_vendor["rows"]] == [f"Fjord {tag}"]
+
+
+async def test_procurement_records_page_and_search(client: AsyncClient, factory: Factory) -> None:
+    tag = uuid.uuid4().hex[:6]
+    tenant = await factory.tenant()
+    admin = await factory.user(tenant, ["tenant_admin"])
+    pid, line_id = await _project_with_line(client, admin.headers, tag)
+    for i in range(7):
+        r = await client.post(f"{API}/procurement-records", headers=admin.headers, json={
+            "project_id": pid, "equipment_id": line_id if i == 0 else None, "vendor_name": f"Vendor {i} {tag}",
+            "po_number": f"8700{i:06d}", "po_date": f"2024-01-{i + 1:02d}",
+            "notes": f"Line 10: {'Mechanical seal' if i % 2 else 'Gasket'} · SAP material MS{i}",
+        })  # fmt: skip
+        assert r.status_code == 201, r.text
+
+    def page(**params: object) -> dict:
+        return {"project_id": pid, **params}
+
+    first = (await client.get(f"{API}/procurement-records/page", headers=admin.headers,
+                              params=page(limit=3))).json()  # fmt: skip
+    assert first["total"] == 7 and [r["po_number"] for r in first["items"]] == [
+        "8700000006",
+        "8700000005",
+        "8700000004",
+    ]
+    last = (await client.get(f"{API}/procurement-records/page", headers=admin.headers,
+                             params=page(limit=3, offset=6))).json()  # fmt: skip
+    assert last["total"] == 7 and [r["po_number"] for r in last["items"]] == ["8700000000"]
+    seals = (await client.get(f"{API}/procurement-records/page", headers=admin.headers,
+                              params=page(q="mechanical seal"))).json()  # fmt: skip
+    assert seals["total"] == 3 and all("Mechanical seal" in r["notes"] for r in seals["items"])
+    by_code = (await client.get(f"{API}/procurement-records/page", headers=admin.headers,
+                                params=page(q="MS4"))).json()  # fmt: skip
+    assert [r["po_number"] for r in by_code["items"]] == ["8700000004"]
+    linked = (await client.get(f"{API}/procurement-records/page", headers=admin.headers,
+                               params=page(with_equipment="true"))).json()  # fmt: skip
+    assert linked["total"] == 1 and linked["items"][0]["equipment_id"] == line_id
+
+    outsider = await factory.user(await factory.tenant(), ["tenant_admin"])
+    theirs = (await client.get(f"{API}/procurement-records/page", headers=outsider.headers,
+                               params=page())).json()  # fmt: skip
+    assert theirs["total"] == 0

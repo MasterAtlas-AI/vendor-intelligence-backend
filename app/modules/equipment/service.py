@@ -49,6 +49,7 @@ from app.modules.equipment.schemas import (
     MelUploadSummary,
     NoteRead,
     NoteWrite,
+    ProcurementPage,
     ProcurementRead,
     ProcurementWrite,
     ProjectEquipmentRead,
@@ -632,6 +633,54 @@ class EquipmentService:
             stmt = stmt.where(ProcurementRecord.equipment_id == equipment_id)
         rows = await self.s.execute(stmt.order_by(ProcurementRecord.po_date.desc().nulls_last()).limit(500))
         return [self._procurement_read(r, name) for r, name in rows.all()]
+
+    async def procurement_page(
+        self,
+        *,
+        project_id: uuid.UUID | None,
+        vendor_id: uuid.UUID | None,
+        equipment_id: uuid.UUID | None,
+        q: str,
+        with_equipment: bool,
+        limit: int,
+        offset: int,
+    ) -> ProcurementPage:
+        """One page of purchase orders, newest first, with the total: for projects with thousands of PO lines
+        (e.g. a SAP PO report). `q` matches the PO number, vendor, description, SAP code or PO text."""
+        self._need(P.EQUIPMENT_READ)
+        where = []
+        if project_id:
+            where.append(ProcurementRecord.project_id == project_id)
+        if vendor_id:
+            where.append(ProcurementRecord.vendor_id == vendor_id)
+        if equipment_id:
+            where.append(ProcurementRecord.equipment_id == equipment_id)
+        if with_equipment:
+            where.append(ProcurementRecord.equipment_id.is_not(None))
+        for word in q.split()[:6]:
+            like = f"%{word.replace('%', '').replace('_', '')}%"
+            where.append(
+                or_(
+                    ProcurementRecord.po_number.ilike(like),
+                    ProcurementRecord.vendor_name.ilike(like),
+                    ProcurementRecord.notes.ilike(like),
+                )
+            )
+        total = await self.s.scalar(select(func.count()).select_from(ProcurementRecord).where(*where)) or 0
+        stmt = (
+            select(ProcurementRecord, Project.name)
+            .join(Project, Project.id == ProcurementRecord.project_id)
+            .where(*where)
+            .order_by(
+                ProcurementRecord.po_date.desc().nulls_last(),
+                ProcurementRecord.po_number.desc(),
+                ProcurementRecord.id,
+            )
+            .limit(limit)
+            .offset(offset)
+        )
+        rows = (await self.s.execute(stmt)).all()
+        return ProcurementPage(items=[self._procurement_read(r, name) for r, name in rows], total=total)
 
     async def _check_refs(
         self, project_id: uuid.UUID | None, equipment_id: uuid.UUID | None, vendor_id: uuid.UUID | None

@@ -217,6 +217,11 @@ class ProcurementRead(BaseModel):
     commercial_hidden: bool = False
 
 
+class ProcurementPage(BaseModel):
+    items: list[ProcurementRead]
+    total: int
+
+
 class NoteWrite(_In):
     kind: NoteKind
     title: str = Field(min_length=1, max_length=200)
