@@ -160,3 +160,39 @@ async def test_procurement_records_page_and_search(client: AsyncClient, factory:
     theirs = (await client.get(f"{API}/procurement-records/page", headers=outsider.headers,
                                params=page())).json()  # fmt: skip
     assert theirs["total"] == 0
+
+
+async def test_procurement_orders_group_lines_by_po(client: AsyncClient, factory: Factory) -> None:
+    """One row per purchase order, its lines in SAP line order; a record without a PO number stands alone."""
+    tag = uuid.uuid4().hex[:6]
+    tenant = await factory.tenant()
+    admin = await factory.user(tenant, ["tenant_admin"])
+    pid, _ = await _project_with_line(client, admin.headers, tag)
+    lines = [("8700001530", 20, 'WITH 1" NPT(F) SCREWED ENDS'), ("8700001530", 10, 'WITH 1/2" NPT(F) SCREWED END'),
+             ("8700001529", 10, "Autodesk subscription")]  # fmt: skip
+    for po, line, detail in lines:
+        r = await client.post(f"{API}/procurement-records", headers=admin.headers, json={
+            "project_id": pid, "vendor_name": f"Fluid Controls {tag}", "po_number": po,
+            "po_date": "2024-08-01" if po.endswith("30") else "2024-07-30",
+            "notes": f"Line {line}: Colour Flow Needle Valves · qty 10 NOS\n{detail}",
+        })  # fmt: skip
+        assert r.status_code == 201, r.text
+    r = await client.post(f"{API}/procurement-records", headers=admin.headers,
+                          json={"project_id": pid, "vendor_name": f"Hand entered {tag}"})  # fmt: skip
+    assert r.status_code == 201, r.text
+
+    got = (await client.get(f"{API}/procurement-records/orders", headers=admin.headers,
+                            params={"project_id": pid})).json()  # fmt: skip
+    assert (got["total"], got["total_lines"]) == (3, 4)
+    first = got["items"][0]
+    assert (first["po_number"], first["line_count"]) == ("8700001530", 2)
+    assert [ln["notes"].split(":")[0] for ln in first["lines"]] == ["Line 10", "Line 20"]
+    assert first["vendor_name"] == f"Fluid Controls {tag}"
+    assert got["items"][1]["po_number"] == "8700001529"
+    assert got["items"][2]["po_number"] == "" and got["items"][2]["line_count"] == 1
+
+    one = (await client.get(f"{API}/procurement-records/orders", headers=admin.headers,
+                            params={"project_id": pid, "q": "1/2"})).json()  # fmt: skip
+    assert (one["total"], one["total_lines"]) == (1, 1) and one["items"][0]["lines"][0]["notes"].startswith(
+        "Line 10"
+    )

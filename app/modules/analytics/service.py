@@ -221,7 +221,8 @@ HIST_TOTALS = text("""
     SELECT
       (SELECT count(*) FROM project_equipment WHERE tenant_id = :tenant AND verification <> 'archived') AS equipment,
       (SELECT count(*) FROM tenant_projects WHERE tenant_id = :tenant AND kind = 'historical') AS historical_projects,
-      (SELECT count(*) FROM procurement_records WHERE tenant_id = :tenant) AS purchase_orders,
+      (SELECT count(DISTINCT (project_id, coalesce(nullif(po_number, ''), id::text))) FROM procurement_records
+         WHERE tenant_id = :tenant AND record_type = 'po') AS purchase_orders,
       (SELECT count(*) FROM knowledge_notes WHERE tenant_id = :tenant) AS notes,
       (SELECT count(*) FROM project_equipment WHERE tenant_id = :tenant AND created_at >= :since) AS added_recently,
       (SELECT count(*) FROM mel_rows WHERE tenant_id = :tenant AND status = 'pending') AS awaiting_review

@@ -1,5 +1,5 @@
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -113,6 +113,7 @@ class ShortlistRow(BaseModel):
         0  # the organization's own projects it was used on (matched locally, never sent to the AI)
     )
     our_equipment: int = 0
+    our_po_lines: int = 0  # purchase order lines from those projects
     flags: list[str]  # gaps worth checking ("No project references on record")
     # Whether its record shows everything the question asked for (equipment, standards, certifications); if not, what
     # isn't on record. Partial matches are listed apart: the gap may be missing data rather than a real lack.
@@ -149,6 +150,23 @@ class DocumentMatch(BaseModel):
     doc_number: str
     title: str
     snippet: str  # matched words wrapped in [[ ]]
+
+
+class PurchaseMatch(BaseModel):
+    """One of the organization's own purchase order lines matching the question ("what did we buy from Hawa")."""
+
+    ref: str  # "P1": cited in the answer only when the organization shares its data with the AI
+    record_id: uuid.UUID
+    project_id: uuid.UUID
+    project_name: str
+    po_number: str
+    po_date: date | None
+    vendor_id: uuid.UUID | None
+    vendor_name: str
+    item: (
+        str  # the line's description as SAP has it ("Centrifugal pump 610-H · SAP material ... · qty 1 NOS")
+    )
+    equipment_id: uuid.UUID | None
 
 
 class HistoryMatch(BaseModel):
@@ -194,6 +212,11 @@ class ChatResponse(BaseModel):
         default_factory=list
     )  # the organization's own matching equipment
     document_matches: list[DocumentMatch] = Field(default_factory=list)
+    purchase_matches: list[PurchaseMatch] = Field(
+        default_factory=list
+    )  # its matching PO lines (newest first)
+    purchase_lines: int = 0  # all matching PO lines (purchase_matches lists the first of them)
+    purchase_orders: int = 0  # the distinct POs among them
     material_codes: list[CodeMatch] = Field(
         default_factory=list
     )  # its SAP codes the answer may cite  # and its matching project documents

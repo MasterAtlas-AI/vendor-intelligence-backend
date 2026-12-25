@@ -330,6 +330,12 @@ async def test_assistant_respects_ai_controls(
                                files={"file": ("lessons.txt", f"Lessons learned {tag}: the booster pump mechanical "
                                                 "seals failed after 3000 hours.".encode(), "text/plain")})  # fmt: skip
     assert report.status_code == 201, report.text
+    # A second project where the vendor only appears on a purchase order also counts as experience.
+    pid2 = (await client.post(f"{API}/projects", headers=admin.headers,
+                              json={"name": "Later FPSO", "kind": "historical"})).json()["id"]  # fmt: skip
+    po = await client.post(f"{API}/procurement-records", headers=admin.headers,
+                           json={"project_id": pid2, "vendor_id": str(vid), "po_number": f"PO-{tag}"})  # fmt: skip
+    assert po.status_code == 201, po.text
     seen: list[str] = []
 
     def answer(text: str) -> dict[str, Any]:
@@ -346,7 +352,8 @@ async def test_assistant_respects_ai_controls(
         ask = {"messages": [{"role": "user", "content": "BB2 pumps?"}]}
         first = (await client.post(f"{API}/assistant/chat", headers=admin.headers, json=ask)).json()
         row = first["shortlist"][0]
-        assert (row["our_projects"], row["scores"]["our_experience"]) == (1, 0.333)
+        assert (row["our_projects"], row["scores"]["our_experience"]) == (2, 0.667)
+        assert (row["our_equipment"], row["our_po_lines"]) == (1, 1)
         assert "our_history" not in seen[0] and '"avl_status"' not in seen[0]  # private data stays local
         assert (
             first["private_data_shared"] is False and "not approved engineering decisions" in first["notice"]

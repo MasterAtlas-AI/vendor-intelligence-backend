@@ -11,7 +11,7 @@ from collections import defaultdict
 from typing import Any
 
 import anyio
-from sqlalchemy import Float, Integer, and_, case, cast, func, literal, or_, select, text
+from sqlalchemy import Float, Integer, String, and_, case, cast, func, literal, or_, select, text, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import undefer
 
@@ -49,6 +49,8 @@ from app.modules.equipment.schemas import (
     MelUploadSummary,
     NoteRead,
     NoteWrite,
+    ProcurementOrder,
+    ProcurementOrderPage,
     ProcurementPage,
     ProcurementRead,
     ProcurementWrite,
@@ -97,6 +99,15 @@ def _span(value: Any) -> tuple[float, float] | None:
     if isinstance(value, list) and len(value) == 2 and all(isinstance(v, int | float) for v in value):
         return float(min(value)), float(max(value))
     return None
+
+
+ORDER_LINES = 300  # lines listed per purchase order (line_count says how many match)
+
+
+def _line_order(r: "ProcurementRead") -> tuple[int, str]:
+    """A PO's lines in SAP line order ("Line 10: ...", "Line 20: ..."), others after them."""
+    m = re.match(r"Line (\d+):", r.notes)
+    return (int(m.group(1)) if m else 10**9, str(r.id))
 
 
 class EquipmentService:
@@ -648,7 +659,101 @@ class EquipmentService:
         """One page of purchase orders, newest first, with the total: for projects with thousands of PO lines
         (e.g. a SAP PO report). `q` matches the PO number, vendor, description, SAP code or PO text."""
         self._need(P.EQUIPMENT_READ)
-        where = []
+        where = self._procurement_filters(project_id, vendor_id, equipment_id, q, with_equipment)
+        total = await self.s.scalar(select(func.count()).select_from(ProcurementRecord).where(*where)) or 0
+        stmt = (
+            select(ProcurementRecord, Project.name)
+            .join(Project, Project.id == ProcurementRecord.project_id)
+            .where(*where)
+            .order_by(
+                ProcurementRecord.po_date.desc().nulls_last(),
+                ProcurementRecord.po_number.desc(),
+                ProcurementRecord.id,
+            )
+            .limit(limit)
+            .offset(offset)
+        )
+        rows = (await self.s.execute(stmt)).all()
+        return ProcurementPage(items=[self._procurement_read(r, name) for r, name in rows], total=total)
+
+    async def procurement_orders(
+        self,
+        *,
+        project_id: uuid.UUID | None,
+        vendor_id: uuid.UUID | None,
+        q: str,
+        with_equipment: bool,
+        limit: int,
+        offset: int,
+    ) -> ProcurementOrderPage:
+        """A page of purchase orders, newest first, each with its matching lines (the same filters as
+        procurement_page): a SAP PO with 40 lines is one order, not 40 rows."""
+        self._need(P.EQUIPMENT_READ)
+        where = self._procurement_filters(project_id, vendor_id, None, q, with_equipment)
+        key = func.coalesce(func.nullif(ProcurementRecord.po_number, ""), cast(ProcurementRecord.id, String))
+        groups = (
+            select(
+                ProcurementRecord.project_id.label("project_id"),
+                key.label("key"),
+                func.max(ProcurementRecord.po_date).label("po_date"),
+                func.count().label("lines"),
+            )
+            .where(*where)
+            .group_by(ProcurementRecord.project_id, key)
+            .subquery()
+        )
+        total, total_lines = (
+            await self.s.execute(select(func.count(), func.coalesce(func.sum(groups.c.lines), 0)))
+        ).one()
+        page = (
+            await self.s.execute(
+                select(groups.c.project_id, groups.c.key, groups.c.lines)
+                .order_by(groups.c.po_date.desc().nulls_last(), groups.c.key.desc())
+                .limit(limit)
+                .offset(offset)
+            )
+        ).all()
+        if not page:
+            return ProcurementOrderPage(items=[], total=int(total), total_lines=int(total_lines))
+        rows = (
+            await self.s.execute(
+                select(ProcurementRecord, Project.name)
+                .join(Project, Project.id == ProcurementRecord.project_id)
+                .where(*where, tuple_(ProcurementRecord.project_id, key).in_([(p, k) for p, k, _ in page]))
+            )
+        ).all()
+        by_order: dict[tuple[uuid.UUID, str], list[ProcurementRead]] = defaultdict(list)
+        for r, name in rows:
+            by_order[(r.project_id, r.po_number or str(r.id))].append(self._procurement_read(r, name))
+        items = []
+        for pid, k, n in page:
+            lines = sorted(by_order.get((pid, k), []), key=_line_order)[:ORDER_LINES]
+            if not lines:
+                continue
+            first = lines[0]
+            items.append(
+                ProcurementOrder(
+                    key=k,
+                    project_id=pid,
+                    po_number=first.po_number,
+                    po_date=max((x.po_date for x in lines if x.po_date), default=None),
+                    vendor_id=next((x.vendor_id for x in lines if x.vendor_id), None),
+                    vendor_name=next((x.vendor_name for x in lines if x.vendor_name), ""),
+                    line_count=int(n),
+                    lines=lines,
+                )
+            )
+        return ProcurementOrderPage(items=items, total=int(total), total_lines=int(total_lines))
+
+    def _procurement_filters(
+        self,
+        project_id: uuid.UUID | None,
+        vendor_id: uuid.UUID | None,
+        equipment_id: uuid.UUID | None,
+        q: str,
+        with_equipment: bool,
+    ) -> list[Any]:
+        where: list[Any] = []
         if project_id:
             where.append(ProcurementRecord.project_id == project_id)
         if vendor_id:
@@ -666,21 +771,7 @@ class EquipmentService:
                     ProcurementRecord.notes.ilike(like),
                 )
             )
-        total = await self.s.scalar(select(func.count()).select_from(ProcurementRecord).where(*where)) or 0
-        stmt = (
-            select(ProcurementRecord, Project.name)
-            .join(Project, Project.id == ProcurementRecord.project_id)
-            .where(*where)
-            .order_by(
-                ProcurementRecord.po_date.desc().nulls_last(),
-                ProcurementRecord.po_number.desc(),
-                ProcurementRecord.id,
-            )
-            .limit(limit)
-            .offset(offset)
-        )
-        rows = (await self.s.execute(stmt)).all()
-        return ProcurementPage(items=[self._procurement_read(r, name) for r, name in rows], total=total)
+        return where
 
     async def _check_refs(
         self, project_id: uuid.UUID | None, equipment_id: uuid.UUID | None, vendor_id: uuid.UUID | None
@@ -881,13 +972,22 @@ class EquipmentService:
         po = (
             await self.s.execute(
                 select(
-                    func.count().filter(ProcurementRecord.record_type == "po"),
+                    # one order can have many lines: count each PO number once per project
+                    func.count(
+                        func.distinct(
+                            func.concat(
+                                ProcurementRecord.project_id,
+                                func.coalesce(func.nullif(ProcurementRecord.po_number, ""), cast(ProcurementRecord.id, String)),
+                            )
+                        )
+                    ).filter(ProcurementRecord.record_type == "po"),
                     func.avg(ProcurementRecord.lead_time_weeks),
                     func.avg(cast(cast(ProcurementRecord.on_time, Integer), Float)),
                     func.avg(ProcurementRecord.performance_rating),
                     func.count().filter(ProcurementRecord.record_type == "quotation"),
                     func.count().filter(ProcurementRecord.technical_status.in_(("accepted", "conditional"))),
                     func.count().filter(ProcurementRecord.technical_status == "rejected"),
+                    func.count().filter(ProcurementRecord.record_type == "po"),
                 ).where(ProcurementRecord.vendor_id == vendor_id)
             )
         ).one()
@@ -902,6 +1002,7 @@ class EquipmentService:
             equipment_count=int(count or 0),
             categories=categories,
             purchase_orders=int(po[0] or 0),
+            purchase_order_lines=int(po[7] or 0),
             avg_lead_time_weeks=rnd(po[1], 1),
             on_time_rate=rnd(po[2]),
             avg_rating=rnd(po[3], 1),
@@ -972,23 +1073,38 @@ class EquipmentService:
         out.sort(key=lambda x: (-x.lines, x.name.lower()))
         return out
 
-    async def history_counts(self, vendor_ids: list[uuid.UUID]) -> dict[uuid.UUID, tuple[int, int]]:
-        """vendor -> (organization projects it was used on, equipment lines) for many vendors at once."""
+    async def history_counts(self, vendor_ids: list[uuid.UUID]) -> dict[uuid.UUID, tuple[int, int, int]]:
+        """vendor -> (organization projects it was used on, equipment lines, PO lines) for many vendors at once.
+
+        A project counts when the vendor is the vendor or maker on one of its equipment lines, or the supplier on one
+        of its purchase orders (archived lines and records left out)."""
         if not vendor_ids or not self.principal.has(P.EQUIPMENT_READ):
             return {}
-        out: dict[uuid.UUID, tuple[int, int]] = {}
+        projects: dict[uuid.UUID, set[uuid.UUID]] = defaultdict(set)
+        lines: dict[uuid.UUID, int] = defaultdict(int)
+        po_lines: dict[uuid.UUID, int] = defaultdict(int)
         for col in (ProjectEquipment.vendor_id, ProjectEquipment.manufacturer_id):
             rows = await self.s.execute(
-                select(col, func.count(func.distinct(ProjectEquipment.project_id)), func.count())
+                select(col, ProjectEquipment.project_id, func.count())
                 .where(col.in_(vendor_ids), ProjectEquipment.verification != "archived")
-                .group_by(col)
+                .group_by(col, ProjectEquipment.project_id)
             )
-            for vid, projects, lines in rows.all():
+            for vid, pid, n in rows.all():
                 if vid is None:
                     continue
-                prev = out.get(vid, (0, 0))
-                out[vid] = (max(prev[0], int(projects)), prev[1] + int(lines))
-        return out
+                projects[vid].add(pid)
+                lines[vid] += int(n)
+        rows = await self.s.execute(
+            select(ProcurementRecord.vendor_id, ProcurementRecord.project_id, func.count())
+            .where(ProcurementRecord.vendor_id.in_(vendor_ids), ProcurementRecord.verification != "archived")
+            .group_by(ProcurementRecord.vendor_id, ProcurementRecord.project_id)
+        )
+        for vid, pid, n in rows.all():
+            if vid is None:
+                continue
+            projects[vid].add(pid)
+            po_lines[vid] += int(n)
+        return {vid: (len(p), lines[vid], po_lines[vid]) for vid, p in projects.items()}
 
     # ------------------------------------------------------------------ attribute definitions
 

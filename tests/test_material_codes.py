@@ -176,3 +176,124 @@ def test_code_question_answered_from_the_codes() -> None:
     out = _code_text("SAP code for BS&W analyzer 1 inch 150#", two)
     assert out.startswith("Best match in your material master: INEBSW213161A") and "[M2]" in out
     assert _code_text("SAP code for a unicorn", {}).startswith("No SAP code in your material master matches")
+
+
+async def test_assistant_finds_vendors_for_a_material_code(
+    client: AsyncClient, factory: Factory, container: Container
+) -> None:
+    """ "Approved vendor for material code X": searched as what the code is, with the organization's own suppliers of
+    that SAP group (from its POs) first, even when their records list no analyzers."""
+    import uuid
+
+    from app.ai.ports import Usage
+    from app.ai.providers.fake import FakeProvider
+    from app.modules.assistant.schemas import AssistantAnswer, AssistantPlan
+    from tests.test_search import _vendor
+
+    tag = uuid.uuid4().hex[:6]
+    tenant = await factory.tenant()
+    admin = await factory.user(tenant, ["tenant_admin"])
+    async with open_session(container.sessionmaker, TenantContext.platform()) as s:
+        await load_codes(s, tenant, _codes(), ["test"])
+    supplier = await _vendor(container, f"Hyperwave Analyzers {tag}", "MY", [])
+    stranger = await _vendor(container, f"Unapproved Analyzers {tag}", "MY", [])
+    for vid, status in ((supplier, "approved"), (stranger, "not_approved")):
+        r = await client.put(f"{API}/my-vendors/{vid}", headers=admin.headers, json={"avl_status": status})
+        assert r.status_code == 200, r.text
+    pid = (await client.post(f"{API}/projects", headers=admin.headers,
+                             json={"name": "Old FPSO", "kind": "historical"})).json()["id"]  # fmt: skip
+    for vid in (supplier, stranger):  # another code of the same BS&W group, bought from both
+        r = await client.post(f"{API}/procurement-records", headers=admin.headers, json={
+            "project_id": pid, "vendor_id": str(vid), "po_number": f"PO-{tag}-{str(vid)[-4:]}",
+            "notes": "Line 10: BS&W Analyzer · SAP material INEBSW21316L2A · group BS&W · qty 1 NOS",
+        })  # fmt: skip
+        assert r.status_code == 201, r.text
+
+    fake = FakeProvider(usage=Usage(model="fake-model"))
+    fake.on(AssistantPlan, lambda _: {"intent": "find_vendors", "search_queries": ["INEBSW213161A vendor"],
+                                      "vendor_names": [], "my_vendors_only": False})  # fmt: skip
+    fake.on(AssistantAnswer, lambda _: {"answer": "Here they are.", "cited_refs": [], "web_sources": [],
+                                        "web_vendors": [], "follow_ups": [], "actions": []})  # fmt: skip
+    previous, container.ai.provider = container.ai.provider, fake
+    try:
+        ask = {
+            "messages": [
+                {"role": "user", "content": "Find the approved vendor for material code INEBSW213161A"}
+            ]
+        }
+        r = await client.post(f"{API}/assistant/chat", headers=admin.headers, json=ask)
+        assert r.status_code == 200, r.text
+        reply = r.json()
+    finally:
+        container.ai.provider = previous
+    steps = {s["label"]: s["detail"] for s in reply["steps"]}
+    assert "INEBSW213161A is BS&W analyzer" in steps["Look up the material code"]
+    assert reply["requirement"]["equipment_categories"] == ["instrumentation.analyzers"]
+    names = [row["name"] for row in reply["shortlist"]]
+    assert names[0] == f"Hyperwave Analyzers {tag}" and f"Unapproved Analyzers {tag}" not in names
+    top = reply["shortlist"][0]
+    assert top["meets_requirements"] is True and "on your PO" in top["matched"][0]
+    assert reply["answer"].startswith("From your purchase orders:\n- Hyperwave Analyzers")
+
+
+async def test_assistant_answers_purchase_order_questions(
+    client: AsyncClient, factory: Factory, container: Container
+) -> None:
+    """ "Show me PO X" / "What did we buy from Y": answered from the organization's own PO lines, listed above the
+    AI's text with their PO numbers, and without a web search."""
+    import uuid
+
+    from app.ai.ports import Usage
+    from app.ai.providers.fake import FakeProvider
+    from app.modules.assistant.schemas import AssistantAnswer, AssistantPlan
+    from tests.test_search import _vendor
+
+    tag = uuid.uuid4().hex[:6]
+    tenant = await factory.tenant()
+    admin = await factory.user(tenant, ["tenant_admin"])
+    crane = await _vendor(container, f"Favco Cranes {tag}", "MY", [])
+    pid = (await client.post(f"{API}/projects", headers=admin.headers,
+                             json={"name": f"Kestrel{tag} FPSO", "kind": "historical"})).json()["id"]  # fmt: skip
+    po = f"87{uuid.uuid4().int % 10**8:08d}"
+    for line, item in ((10, "Pedestal Crane-50-XC-9610"), (20, "Pedestal Crane-90-XC-9620")):
+        r = await client.post(f"{API}/procurement-records", headers=admin.headers, json={
+            "project_id": pid, "vendor_id": str(crane), "vendor_name": f"Favco Cranes {tag}", "po_number": po,
+            "po_date": "2019-10-11",
+            "notes": f"Line {line}: {item} · SAP material MEPAPEDCPKG · group PED CRANE · qty 1 LS",
+        })  # fmt: skip
+        assert r.status_code == 201, r.text
+
+    async def ask(question: str, names: list[str]) -> dict:  # type: ignore[type-arg]
+        fake = FakeProvider(usage=Usage(model="fake-model"))
+        fake.on(AssistantPlan, lambda _: {"intent": "vendor_details", "search_queries": [question],
+                                          "vendor_names": names, "my_vendors_only": False})  # fmt: skip
+        fake.on(AssistantAnswer, lambda _: {"answer": "Summary.", "cited_refs": [], "web_sources": [],
+                                            "web_vendors": [], "follow_ups": [], "actions": []})  # fmt: skip
+        previous, container.ai.provider = container.ai.provider, fake
+        try:
+            r = await client.post(f"{API}/assistant/chat", headers=admin.headers,
+                                  json={"messages": [{"role": "user", "content": question}]})  # fmt: skip
+            assert r.status_code == 200, r.text
+            return r.json()  # type: ignore[no-any-return]
+        finally:
+            container.ai.provider = previous
+
+    reply = await ask(f"Show me PO {po}", [])
+    assert (reply["purchase_lines"], reply["purchase_orders"]) == (2, 1)
+    assert [m["po_number"] for m in reply["purchase_matches"]] == [po, po]
+    assert {m["item"] for m in reply["purchase_matches"]} == {
+        "Pedestal Crane-50-XC-9610 · SAP material MEPAPEDCPKG · group PED CRANE · qty 1 LS",
+        "Pedestal Crane-90-XC-9620 · SAP material MEPAPEDCPKG · group PED CRANE · qty 1 LS",
+    }
+    assert reply["answer"].startswith("From your purchase orders: 2 matching lines on 1 PO:\n- PO " + po)
+    assert reply["web_sources"] == []
+    steps = {s["label"]: s["detail"] for s in reply["steps"]}
+    assert steps["Search your purchase orders"].startswith("2 matching PO lines on 1 PO")
+
+    reply = await ask(
+        f"What did we buy from Favco Cranes {tag} on Kestrel{tag} FPSO?", [f"Favco Cranes {tag}"]
+    )
+    assert reply["purchase_lines"] == 2 and reply["purchase_matches"][0]["vendor_id"] == str(crane)
+
+    reply = await ask(f"Which pumps did we buy for Kestrel{tag} FPSO?", [])  # no such line: nothing invented
+    assert reply["purchase_matches"] == [] and reply["purchase_lines"] == 0

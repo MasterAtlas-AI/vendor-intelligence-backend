@@ -222,6 +222,26 @@ class ProcurementPage(BaseModel):
     total: int
 
 
+class ProcurementOrder(BaseModel):
+    """One purchase order with its lines (a SAP PO has a line per item): the lines matching the search, in line
+    order. A record without a PO number is an order of its own."""
+
+    key: str  # the PO number, or the record's id when it has none
+    project_id: uuid.UUID
+    po_number: str
+    po_date: date | None
+    vendor_id: uuid.UUID | None
+    vendor_name: str
+    line_count: int  # matching lines (lines lists up to ORDER_LINES of them)
+    lines: list[ProcurementRead]
+
+
+class ProcurementOrderPage(BaseModel):
+    items: list[ProcurementOrder]
+    total: int  # matching orders
+    total_lines: int  # and their matching lines
+
+
 class NoteWrite(_In):
     kind: NoteKind
     title: str = Field(min_length=1, max_length=200)
@@ -259,7 +279,8 @@ class VendorHistory(BaseModel):
     projects: list[ProjectRef]
     equipment_count: int
     categories: list[str]
-    purchase_orders: int
+    purchase_orders: int  # distinct POs
+    purchase_order_lines: int = 0
     quotations: int = 0
     technically_accepted: int = 0  # technical bid evaluations it passed (accepted or conditional)
     technically_rejected: int = 0

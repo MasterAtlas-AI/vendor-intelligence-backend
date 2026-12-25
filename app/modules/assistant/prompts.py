@@ -30,7 +30,7 @@ Decide what to look up in the vendor knowledge base to answer the user's latest 
 ANSWER = register(
     Prompt(
         name="assistant_answer",
-        version=15,
+        version=16,
         reasoning_effort="low",
         instructions=f"""You are MasterAtlas, a procurement intelligence assistant for engineering, procurement and supply-chain
 teams in FPSO, offshore oil & gas, LNG, refining and petrochemicals, power, process and marine industries. You find,
@@ -59,6 +59,10 @@ SOURCES (both every time, unless "Scope" turns the web search off)
   asks for a code, answer from them: give the code with its short text and cite it as [M1], [M2]... right after it;
   if several fit, list them and say what differs (material, size, rating, end connection, capacity band, unit). Never
   invent or alter a code. If none fits exactly, say so and give the closest ones.
+- "Our purchase orders" are lines from the organization's own POs that match the question (PO number, date, vendor,
+  item). The app already lists them above your answer: don't repeat the list. Summarise what they show (who supplied
+  what, on which POs, when) and cite lines as [P1], [P2]... The PO data has no prices or delivery dates: never guess
+  them. If Scope says PO lines were found but none are given to you, don't say there are none.
 
 SCOPE ("Scope" in the input says what the user asked for)
 - Web search off (the user asked only about the organization's own or approved vendors, which the web can't know):
@@ -143,6 +147,7 @@ THE ANSWER
             "\n\nOur project history (the organization's own executed projects):\n{history}"
             "\n\nOur project documents (passages that match the request):\n{documents}"
             "\n\nOur SAP codes (the organization's own material and service codes):\n{codes}"
+            "\n\nOur purchase orders (the organization's own PO lines that match):\n{purchase_orders}"
         ),
     )
 )

@@ -19,13 +19,14 @@ import asyncio
 import re
 import time
 import uuid
+from collections import defaultdict
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any
 
 import structlog
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -52,6 +53,7 @@ from app.modules.assistant.schemas import (
     DimensionScores,
     DocumentMatch,
     HistoryMatch,
+    PurchaseMatch,
     SavedMessage,
     ShortlistRow,
     SuggestedAction,
@@ -61,13 +63,23 @@ from app.modules.assistant.schemas import (
     WebVendorFound,
 )
 from app.modules.equipment.documents import DocumentHit, find_documents
+from app.modules.equipment.models import ProcurementRecord
 from app.modules.equipment.schemas import EquipmentSearch, ProjectEquipmentRead
 from app.modules.equipment.service import EquipmentService
-from app.modules.materials.answer import CODE_QUESTION, CODE_TOKEN, VENDOR_WORDS, find_codes
+from app.modules.materials.answer import (
+    CODE_QUESTION,
+    CODE_TOKEN,
+    SYNONYMS,
+    VENDOR_WORDS,
+    find_codes,
+    parse_question,
+)
 from app.modules.materials.models import MaterialCode
+from app.modules.projects.models import Project
 from app.modules.search.schemas import SearchFilters, SearchHit, SearchIntent, SearchRequest, SearchResponse
 from app.modules.search.service import SearchService, taxonomy
 from app.modules.taxonomy.models import EquipmentCategory
+from app.modules.tenant_vendors.models import TenantVendorLink
 from app.modules.tenants.policy import ai_controls
 from app.modules.vendors.models import Vendor, VendorAlias, VendorDomain
 from app.modules.vendors.schemas import VendorDetail
@@ -89,6 +101,23 @@ WEB_REF = re.compile(r"\[(W\d{1,2})\]")
 HIST_REF = re.compile(r"\[(H\d{1,2})\]")  # the organization's own equipment lines
 DOC_REF = re.compile(r"\[(D\d{1,2})\]")  # and its project documents
 CODE_REF = re.compile(r"\[(M\d{1,2})\]")  # and its SAP material / service codes
+PO_REF = re.compile(r"\[(P\d{1,2})\]")  # and its purchase order lines
+# Questions about the organization's own purchases: "what did we buy from Hawa", "show PO 8700000113", "who supplied
+# the crude transfer pumps on 98/2".
+PO_QUESTION = re.compile(
+    r"\b(po|pos|p\.o\.?|purchase\s+orders?|purchas(e|ed|es|ing)|bought|buy|ordered|procured)\b"
+    r"|\b(who|which\s+vendors?)\s+(supplied|delivered)\b|\b\d{10}\b",
+    re.IGNORECASE,
+)
+PO_NUMBER = re.compile(r"\b\d{10}\b")
+PO_LINES = 15  # PO lines listed (and, when allowed, sent to the AI)
+PO_STOPWORDS = frozenset(
+    "a an and any all are at by did do does find for from give have how i in is it list many me much of on or our "
+    "show tell that the their them there these this those to us was we were what when where which who whom with "
+    "po pos p.o purchase purchased purchases purchasing order orders ordered bought buy procured supplied "
+    "delivered vendor vendors supplier suppliers item items line lines project projects details detail please "
+    "latest last recent ever place placed raise raised get got made had has have".split()
+)
 DOCUMENTS = 5
 HISTORY_LINES = 10
 WEB_PAGES = 99  # web pages the answer and the web-supplier list may point at
@@ -126,11 +155,39 @@ def _strip_links(text: str) -> str:
 # supplier whose only site is one of these is a generic hit and is dropped.
 GENERIC_WEB_DOMAINS = frozenset(
     {
-        "alibaba.com", "aliexpress.com", "made-in-china.com", "indiamart.com", "tradeindia.com", "exportersindia.com",
-        "globalsources.com", "dhgate.com", "ec21.com", "ecplaza.net", "tradekey.com", "thomasnet.com", "globalspec.com",
-        "europages.com", "kompass.com", "yellowpages.com", "dnb.com", "zoominfo.com", "crunchbase.com",
-        "linkedin.com", "facebook.com", "twitter.com", "x.com", "youtube.com", "instagram.com", "wikipedia.org",
-        "amazon.com", "ebay.com", "mfg.com", "directindustry.com", "machinio.com", "bizvibe.com", "ensun.io",
+        "alibaba.com",
+        "aliexpress.com",
+        "made-in-china.com",
+        "indiamart.com",
+        "tradeindia.com",
+        "exportersindia.com",
+        "globalsources.com",
+        "dhgate.com",
+        "ec21.com",
+        "ecplaza.net",
+        "tradekey.com",
+        "thomasnet.com",
+        "globalspec.com",
+        "europages.com",
+        "kompass.com",
+        "yellowpages.com",
+        "dnb.com",
+        "zoominfo.com",
+        "crunchbase.com",
+        "linkedin.com",
+        "facebook.com",
+        "twitter.com",
+        "x.com",
+        "youtube.com",
+        "instagram.com",
+        "wikipedia.org",
+        "amazon.com",
+        "ebay.com",
+        "mfg.com",
+        "directindustry.com",
+        "machinio.com",
+        "bizvibe.com",
+        "ensun.io",
     }
 )
 # "approved vendors / suppliers", "AVL", "approved vendor list": the organization's own approved vendors only.
@@ -155,7 +212,7 @@ def _record(
     ref: str,
     v: VendorDetail,
     private: bool = False,
-    history: tuple[int, int] | None = None,
+    history: tuple[int, int, int] | None = None,
     fit: "Fit | None" = None,
 ) -> dict[str, Any]:
     """What the answer model sees about one vendor: approved facts only, compact. The organization's own data (AVL
@@ -204,7 +261,13 @@ def _record(
         record["avl_status"] = v.tenant.avl_status.value if v.tenant else None
         record["tags"] = v.tenant.tags if v.tenant else []
         if history and history[0]:
-            record["our_history"] = f"used on {history[0]} of our projects ({history[1]} equipment lines)"
+            parts = [
+                f"{history[1]} equipment lines" if history[1] else "",
+                f"{history[2]} PO lines" if history[2] else "",
+            ]
+            record["our_history"] = (
+                f"used on {history[0]} of our projects ({', '.join(x for x in parts if x)})"
+            )
     return record
 
 
@@ -213,6 +276,14 @@ REFERENCES_FOR_FULL_SCORE = 5
 OUR_PROJECTS_FOR_FULL_SCORE = (
     3  # used on this many of the organization's own projects = full experience score
 )
+
+
+def _code_item(m: MaterialCode) -> str:
+    """What a code is, in words: its SAP group's name ("BS&W ANALYZER" -> "BS&W analyzer")."""
+    name = (m.material_group_name or m.item or "").strip()
+    if name.isupper():  # keep abbreviations ("BS&W", "HC") as written
+        name = " ".join(w if len(w) <= 2 or not w.isalpha() else w.lower() for w in name.split())
+    return name[:1].upper() + name[1:]
 
 
 def _plan_summary(plan: AssistantPlan, previous: list[VendorDetail]) -> str:
@@ -350,6 +421,59 @@ def _code_text(question: str, codes: dict[str, "MaterialCode"]) -> str:
     )
 
 
+def _po_item(notes: str) -> str:
+    """A PO line's description from its notes ("Line 10: Centrifugal pump 610-H · SAP material ... · qty 1 NOS")."""
+    first = next((ln for ln in notes.splitlines() if ln.strip() and not ln.startswith("[")), "")
+    first = re.sub(r"^Line \d+:\s*", "", first)
+    first = re.sub(r"\s*·\s*SAP vendor \S+.*$", "", first)
+    # SPE's catch-all codes for one-off purchases ("MAOPKGDWN", group MARINOPS) say nothing about the item.
+    first = re.sub(r"\s*·\s*SAP material MAOPKG\w*(\s*·\s*group \w+)?", "", first)
+    return first.strip()[:200]
+
+
+def _po_record(ref: str, r: "ProcurementRecord", project: str) -> dict[str, Any]:
+    """One of the organization's PO lines, as the answer model sees it (only when sharing is allowed)."""
+    return {
+        "ref": ref, "po_number": r.po_number, "po_date": r.po_date.isoformat() if r.po_date else None,
+        "vendor": r.vendor_name, "item": _po_item(r.notes), "project": project,
+    }  # fmt: skip
+
+
+def _with_po_lines(
+    text: str,
+    refs: dict[str, tuple["ProcurementRecord", str]],
+    total: int,
+    pos: int,
+    vendors: list[tuple[str, int, int]] | None = None,
+) -> str:
+    """The matching PO lines, listed by the app above the AI's text (it may not be given them)."""
+    head = f"From your purchase orders: {total} matching line{'s' if total != 1 else ''} on {pos} PO{'s' if pos != 1 else ''}:"
+    lines = [
+        f"- PO {r.po_number}{f' ({r.po_date.isoformat()})' if r.po_date else ''} · {r.vendor_name} · "
+        f"{_po_item(r.notes)} · {name} [{ref}]"
+        for ref, (r, name) in list(refs.items())[:8]
+    ]
+    more = total - len(lines)
+    tail = (
+        [f"…and {more} more line{'s' if more != 1 else ''} in the project's Procurement tab."]
+        if more > 0
+        else []
+    )
+    if vendors and len(vendors) > 1:
+        shown = "; ".join(f"{v} ({n} PO{'s' if n != 1 else ''})" for v, n, _ in vendors)
+        head += f"\nSuppliers: {shown}{'; and others' if len(vendors) == 8 else ''}.\nNewest lines:"
+    return head + "\n" + "\n".join(lines + tail) + ("\n\n" + text if text.strip() else "")
+
+
+def _with_purchases(text: str, bought: dict[uuid.UUID, str], refs: dict[str, VendorDetail]) -> str:
+    """The suppliers the organization's own POs show for the item, ahead of the AI's text (it isn't given the POs
+    when the organization keeps its data out of prompts)."""
+    lines = [f"- {v.display_name} [{ref}]: {bought[v.id]}" for ref, v in refs.items() if v.id in bought]
+    if not lines:
+        return text
+    return "From your purchase orders:\n" + "\n".join(lines) + ("\n\n" + text if text.strip() else "")
+
+
 def _with_codes(text: str, codes: dict[str, "MaterialCode"], shared: bool) -> str:
     """A code question's answer always names the codes found: if the AI didn't cite them (or wasn't given them,
     when the organization keeps its data out of prompts), they are listed under the text."""
@@ -479,7 +603,7 @@ def _shortlist_row(
     v: VendorDetail,
     hit: SearchHit | None,
     req: SearchIntent | None,
-    history: tuple[int, int] | None = None,
+    history: tuple[int, int, int] | None = None,
     has_history: bool = False,
     fit: Fit | None = None,
 ) -> ShortlistRow:
@@ -533,7 +657,7 @@ def _shortlist_row(
             track_record=round(min(1.0, (references + fpso) / REFERENCES_FOR_FULL_SCORE), 3),
             data_quality=clamp(data_quality) or 0.0,
             approved_vendor=AVL_SCORE.get(avl or "unassessed", 0.3),
-            our_experience=round(min(1.0, (history or (0, 0))[0] / OUR_PROJECTS_FOR_FULL_SCORE), 3)
+            our_experience=round(min(1.0, (history or (0, 0, 0))[0] / OUR_PROJECTS_FOR_FULL_SCORE), 3)
             if has_history
             else None,
         ),
@@ -542,8 +666,9 @@ def _shortlist_row(
         references=references,
         fpso_references=fpso,
         certifications=len(v.certifications),
-        our_projects=(history or (0, 0))[0],
-        our_equipment=(history or (0, 0))[1],
+        our_projects=(history or (0, 0, 0))[0],
+        our_equipment=(history or (0, 0, 0))[1],
+        our_po_lines=(history or (0, 0, 0))[2],
         flags=flags,
         meets_requirements=not fit.missing,
         missing=fit.missing,
@@ -650,6 +775,164 @@ class AssistantService:
             ]
         return ids or await self._vendors_named(names)
 
+    async def _purchases(
+        self, question: str, vendor_names: list[str]
+    ) -> tuple[list[tuple[ProcurementRecord, str]], int, int, list[tuple[str, int, int]]]:
+        """The organization's PO lines the question asks about: by PO number, vendor (its group's records too),
+        project and item words, newest first -> (first lines with their project's name, all lines, distinct POs).
+        Also who supplied them: [(vendor, POs, lines)], most POs first. Nothing when the question names none of these."""
+        if self.principal.tenant_id is None:
+            return [], 0, 0, []
+        text = question.lower()
+        conds: list[Any] = [ProcurementRecord.verification != "archived"]
+        numbers = PO_NUMBER.findall(question)
+        if numbers:
+            conds.append(ProcurementRecord.po_number.in_(numbers))
+        names = [n.strip() for n in vendor_names if n.strip()]
+        skip = {w for n in names for w in re.findall(r"[a-z0-9&]+", n.lower())}
+        vendor_ids = await self._vendor_family(names) if names else []
+        if names:
+            conds.append(
+                or_(
+                    ProcurementRecord.vendor_id.in_(vendor_ids),
+                    *(ProcurementRecord.vendor_name.ilike(f"%{n[:40]}%") for n in names),
+                )
+            )
+        wanted_projects = []
+        for pid, name in (await self.s.execute(select(Project.id, Project.name))).all():
+            first = name.split()[0].lower() if name.split() else ""
+            named = name.lower() in text or (
+                bool(first)
+                and (any(ch.isdigit() for ch in first) or len(first) >= 4)
+                and re.search(rf"(?<![\w/]){re.escape(first)}(?![\w/])", text) is not None
+            )
+            if named:
+                wanted_projects.append(pid)
+                skip |= set(re.findall(r"[a-z0-9&/]+", name.lower()))
+        if wanted_projects:
+            conds.append(ProcurementRecord.project_id.in_(wanted_projects))
+        words: list[str] = []
+        for raw in re.findall(r"[a-z0-9][a-z0-9&/.\-]*", text):
+            w = raw.strip(".-")
+            if len(w) < 3 or w in PO_STOPWORDS or w in skip or PO_NUMBER.fullmatch(w):
+                continue
+            w = w[:-1] if len(w) > 4 and w.endswith("s") and not w.endswith("ss") else w
+            if w not in words:
+                words.append(w)
+
+        # Item words are matched on the line itself (its first line of notes) in the spellings SAP uses too
+        # ("control valve" -> "CTRL VLV"); if no line says them, on the PO's long text ("crude transfer pump" is only
+        # written there).
+        def matching(text_col: Any) -> list[Any]:
+            return [or_(*(text_col.ilike(f"%{x}%") for x in (w, *SYNONYMS.get(w, ())))) for w in words[:6]]
+
+        if not (numbers or names or wanted_projects or words):
+            return [], 0, 0, []
+
+        async def count(where: list[Any]) -> tuple[int, int]:
+            n, distinct = (
+                await self.s.execute(
+                    select(func.count(), func.count(func.distinct(ProcurementRecord.po_number))).where(*where)
+                )
+            ).one()
+            return int(n), int(distinct)
+
+        lines = pos = 0
+        for item_conds in (
+            (matching(func.split_part(ProcurementRecord.notes, "\n", 1)), matching(ProcurementRecord.notes))
+            if words
+            else ([],)
+        ):
+            lines, pos = await count([*conds, *item_conds])
+            if lines:
+                conds += item_conds
+                break
+        if not lines:  # nothing matches: list nothing rather than everything else the question named
+            return [], 0, 0, []
+        rows = await self.s.execute(
+            select(ProcurementRecord, Project.name)
+            .join(Project, Project.id == ProcurementRecord.project_id)
+            .where(*conds)
+            .order_by(ProcurementRecord.po_date.desc().nulls_last(), ProcurementRecord.po_number.desc())
+            .limit(PO_LINES)
+        )
+        found = [(r, name) for r, name in rows.all()]
+        by_vendor = (
+            await self.s.execute(
+                select(
+                    func.max(ProcurementRecord.vendor_name),
+                    func.count(func.distinct(ProcurementRecord.po_number)),
+                    func.count(),
+                )
+                .where(*conds)
+                .group_by(func.upper(ProcurementRecord.vendor_name))  # "EMERSON ..." and "Emerson ..." are one
+                .order_by(func.count(func.distinct(ProcurementRecord.po_number)).desc(), func.count().desc())
+                .limit(8)
+            )
+        ).all()
+        return found, lines, pos, [(v, int(n), int(m)) for v, n, m in by_vendor]
+
+    async def _bought_from(
+        self, typed: list[tuple[MaterialCode, str | None, str | None]], approved_only: bool
+    ) -> dict[uuid.UUID, str]:
+        """Vendors the organization's purchase orders show supplying a typed code, else another code of the same SAP
+        group (the same item in another size or rating): vendor -> "Supplied … on PO …, project"."""
+        if self.principal.tenant_id is None or not self.principal.has(P.EQUIPMENT_READ):
+            return {}
+        out: dict[uuid.UUID, str] = {}
+        for m, _, _ in typed:
+            for pattern, what in (
+                (f"%SAP material {m.code} %", f"this code ({m.code})"),
+                (
+                    f"% group {m.material_group} %",
+                    f"{_code_item(m) or m.material_group} (SAP group {m.material_group})",
+                ),
+            ):
+                if not m.material_group and "group" in pattern:
+                    continue
+                stmt = (
+                    select(ProcurementRecord.vendor_id, ProcurementRecord.po_number, Project.name)
+                    .join(Project, Project.id == ProcurementRecord.project_id)
+                    .where(
+                        ProcurementRecord.vendor_id.is_not(None),
+                        ProcurementRecord.verification != "archived",
+                        ProcurementRecord.notes.ilike(pattern),
+                    )
+                    .order_by(ProcurementRecord.po_date.desc().nulls_last())
+                    .limit(200)
+                )
+                if approved_only:
+                    stmt = stmt.join(
+                        TenantVendorLink,
+                        and_(
+                            TenantVendorLink.vendor_id == ProcurementRecord.vendor_id,
+                            TenantVendorLink.tenant_id == self.principal.tenant_id,
+                        ),
+                    ).where(TenantVendorLink.avl_status == AvlStatus.APPROVED)
+                pos: dict[uuid.UUID, dict[str, str]] = defaultdict(dict)
+                for vid, po, project in (await self.s.execute(stmt)).all():
+                    if vid is not None:
+                        pos[vid][po] = project
+                for vid, by_po in pos.items():
+                    if vid not in out:
+                        listed = ", ".join(f"{po} ({proj})" for po, proj in list(by_po.items())[:3])
+                        out[vid] = f"Supplied {what} on your PO {listed}"
+                if pos:
+                    break  # the exact code found: don't widen to the group
+        return out
+
+    async def _typed_codes(self, question: str) -> list[tuple[MaterialCode, str | None, str | None]]:
+        """The organization's codes typed in the question, with their equipment category's code and name."""
+        codes = parse_question(question).codes
+        if self.principal.tenant_id is None or not codes:
+            return []
+        rows = await self.s.execute(
+            select(MaterialCode, EquipmentCategory.code, EquipmentCategory.name)
+            .outerjoin(EquipmentCategory, EquipmentCategory.id == MaterialCode.category_id)
+            .where(MaterialCode.tenant_id == self.principal.tenant_id, MaterialCode.code.in_(codes[:5]))
+        )
+        return [(m, code, name) for m, code, name in rows.all()]
+
     async def _vendors_named(self, names: list[str]) -> list[uuid.UUID]:
         ids: list[uuid.UUID] = []
         for name in names[:MAX_NAMED]:
@@ -743,6 +1026,38 @@ class AssistantService:
             countries=countries,
         )
         searched = [q.strip() for q in plan.search_queries if q.strip()][:MAX_SEARCHES]
+        # Vendors for one of the organization's codes ("approved vendor for material code INEBSW213161A"): no vendor
+        # record carries SPE's codes, so search for what the code is (its equipment category and SAP group) instead.
+        typed = await self._typed_codes(question) if VENDOR_WORDS.search(question) else []
+        bought: dict[uuid.UUID, str] = {}  # vendor -> what the organization's POs show it supplied
+        if typed:
+            cats = list(dict.fromkeys(c for _, c, _ in typed if c))
+            asked = asked.model_copy(
+                update={
+                    "equipment_categories": list(dict.fromkeys([*asked.equipment_categories, *cats])),
+                    "keywords": ", ".join(dict.fromkeys(_code_item(m) or m.short_text for m, _, _ in typed)),
+                }
+            )
+            names = list(dict.fromkeys(n for m, _, cat_name in typed for n in (cat_name, _code_item(m)) if n))
+            searched = [*names, *(q for q in searched if not CODE_TOKEN.search(q))][:MAX_SEARCHES]
+            step(
+                "codes",
+                "Look up the material code",
+                "; ".join(
+                    f"{m.code} is {_code_item(m) or m.short_text}" + (f" ({n})" if n else "")
+                    for m, _, n in typed
+                ),
+            )
+            bought = await self._bought_from(typed, approved_only)
+            if bought:
+                ordered = [*bought, *(v for v in ordered if v not in bought)]
+            step(
+                "history",
+                "Search your purchase orders",
+                f"{len(bought)} supplier{'s' if len(bought) != 1 else ''} of this item on your POs"
+                if bought
+                else "No purchase order for this item or its SAP group",
+            )
         # A question about a vendor itself ("Sulzer certifications", "Does KSB hold API 610?"): the answer is about
         # that vendor and its own records (the group's other companies too), not a shortlist from searching the
         # rest of the words. A question that also names equipment, services or places still searches.
@@ -829,6 +1144,12 @@ class AssistantService:
             )
         labels = await self._labels(requirement)
         fits = {d.id: _fit(d, requirement, labels) for d in details}
+        if bought and requirement is not None:
+            without_equipment = requirement.model_copy(update={"equipment_categories": []})
+            for vid in bought:
+                if vid in fits:
+                    rest = _fit(next(d for d in details if d.id == vid), without_equipment, labels)
+                    fits[vid] = Fit(1.0, rest.standards, rest.missing)
         details.sort(key=lambda d: bool(fits[d.id].missing))  # stable: search order kept within each group
         refs = {f"V{i}": v for i, v in enumerate(details, start=1)}
         scope = [f"in {', '.join(countries)}"] if countries else []
@@ -875,6 +1196,22 @@ class AssistantService:
                 + ("" if controls.share_private_data or not found_docs else " (kept on the server)"),
             )
         doc_refs = {f"D{i}": d for i, d in enumerate(found_docs, start=1)}
+        # The organization's own purchase orders, for questions about what it bought ("what did we buy from Hawa",
+        # "show PO 8700000113"): found locally, listed above the answer, sent to the AI only when it's allowed.
+        po_rows: list[tuple[ProcurementRecord, str]] = []
+        po_vendors: list[tuple[str, int, int]] = []
+        po_lines = po_count = 0
+        if has_history and not bought and PO_QUESTION.search(question):
+            po_rows, po_lines, po_count, po_vendors = await self._purchases(question, plan.vendor_names)
+            step(
+                "history",
+                "Search your purchase orders",
+                f"{po_lines} matching PO line{'s' if po_lines != 1 else ''} on {po_count} PO"
+                f"{'s' if po_count != 1 else ''}"
+                + ("" if controls.share_private_data or not po_rows else " (kept on the server)"),
+            )
+        po_refs = {f"P{i}": r for i, r in enumerate(po_rows, start=1)}
+        shared_pos = po_refs if controls.share_private_data else {}
         shared = hist_refs if controls.share_private_data else {}
         shared_docs = doc_refs if controls.share_private_data else {}
         # The organization's SAP codes, when the question asks for one ("SAP code for a 12" ultrasonic flow meter") or
@@ -900,6 +1237,7 @@ class AssistantService:
             plan.intent != "out_of_scope"
             and not own_only
             and not (code_question and not VENDOR_WORDS.search(question))
+            and not po_rows  # a question about the organization's own purchases: the web can't know them
         )
         asked_for = [f"countries: {', '.join(countries)}"] if countries else []
         if own_only:
@@ -910,6 +1248,12 @@ class AssistantService:
                 if shared_codes
                 else f"the user also asks for SAP codes: {len(found_codes)} matching codes were found in our material "
                 "master and the app lists them under your answer (they are not given to you): don't say there are none"
+            )
+        if po_rows:
+            asked_for.append(
+                f"the user asks about the organization's own purchase orders: {po_lines} matching PO lines on "
+                f"{po_count} POs; the app lists them above your answer"
+                + ("" if shared_pos else " (they are not given to you): don't say there are none")
             )
         asked_for.append(f"web search: {'on' if web else 'off'}")
         await self._release()
@@ -933,6 +1277,7 @@ class AssistantService:
                 history=[_history_record(ref, e) for ref, e in shared.items()],
                 documents=[_document_record(ref, d) for ref, d in shared_docs.items()],
                 codes=[_code_record(ref, m) for ref, m in shared_codes.items()],
+                purchase_orders=[_po_record(ref, r, name) for ref, (r, name) in shared_pos.items()],
             )
 
         try:
@@ -955,7 +1300,13 @@ class AssistantService:
             if web and plan.intent in ("find_vendors", "compare", "knowledge_question")
             else []
         )
-        text, removed = self._ground(_strip_links(answer.answer), refs, pages, {**shared, **shared_docs, **shared_codes})
+        text, removed = self._ground(
+            _strip_links(answer.answer), refs, pages, {**shared, **shared_docs, **shared_codes, **shared_pos}
+        )
+        if bought:
+            text = _with_purchases(text, bought, refs)
+        if po_refs:
+            text = _with_po_lines(text, po_refs, po_lines, po_count, po_vendors)
         if code_question:
             text = _with_codes(text, code_refs, shared=bool(shared_codes))
         else:
@@ -988,6 +1339,9 @@ class AssistantService:
                 for ref, v in refs.items()
             ]
         )
+        for row in shortlist:
+            if row.vendor_id in bought:
+                row.matched = [bought[row.vendor_id], *row.matched][:4]
         if shortlist:
             full = sum(1 for r in shortlist if r.meets_requirements)
             step(
@@ -1049,6 +1403,23 @@ class AssistantService:
                 for ref, d in doc_refs.items()
             ],
             material_codes=await self._code_matches(code_refs),
+            purchase_matches=[
+                PurchaseMatch(
+                    ref=ref,
+                    record_id=r.id,
+                    project_id=r.project_id,
+                    project_name=name,
+                    po_number=r.po_number,
+                    po_date=r.po_date,
+                    vendor_id=r.vendor_id,
+                    vendor_name=r.vendor_name,
+                    item=_po_item(r.notes),
+                    equipment_id=r.equipment_id,
+                )
+                for ref, (r, name) in po_refs.items()
+            ],
+            purchase_lines=po_lines,
+            purchase_orders=po_count,
         )
         return await self._save(saved, req.messages[-1].content, reply)
 
@@ -1101,7 +1472,7 @@ class AssistantService:
         self,
         requirement: SearchIntent | None,
         details: list[VendorDetail],
-        counts: dict[uuid.UUID, tuple[int, int]],
+        counts: dict[uuid.UUID, tuple[int, int, int]],
     ) -> list[ProjectEquipmentRead]:
         """The organization's equipment lines for the requested categories, else for the shortlisted vendors it used."""
         svc = EquipmentService(self.s, self.principal)
@@ -1397,7 +1768,8 @@ class AssistantService:
             removed += 1
             return ""
 
-        text = CODE_REF.sub(
-            keep, DOC_REF.sub(keep, HIST_REF.sub(keep, WEB_REF.sub(keep, REF.sub(keep, text))))
+        text = PO_REF.sub(
+            keep,
+            CODE_REF.sub(keep, DOC_REF.sub(keep, HIST_REF.sub(keep, WEB_REF.sub(keep, REF.sub(keep, text))))),
         )
         return re.sub(r"[ \t]{2,}", " ", text).strip(), removed
