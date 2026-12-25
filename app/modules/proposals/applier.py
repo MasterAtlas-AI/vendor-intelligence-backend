@@ -216,6 +216,11 @@ class Applier:
         return Applied("vendors", vendor.id, vendor.id)
 
     async def _add_domain(self, vendor: Vendor, p: dict[str, Any]) -> Applied:
+        if p.get("shared_domain"):
+            # A group website: the company shares a site another vendor owns. Kept as its website, not claimed.
+            if not vendor.website:
+                vendor.website = f"https://{p['domain']}"
+            return Applied("vendors", vendor.id, vendor.id)
         row = await self._claim_domain(vendor.id, p["domain"], primary=False)
         return Applied("vendor_domains", row.id, vendor.id)
 

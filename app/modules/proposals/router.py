@@ -24,6 +24,7 @@ from app.modules.proposals.schemas import (
     ProposalDetail,
     ProposalPage,
     RequestInfo,
+    WebsiteResolution,
 )
 from app.modules.proposals.service import NewItem, ProposalService, summarize
 from app.modules.search.indexing import queue_refresh_if_stale
@@ -119,6 +120,24 @@ async def approve(
 ) -> ProposalDetail:
     proposal = await svc.approve(proposal_id, body.item_ids, body.note, body.version)
     await _after_approval(c, [Approved.of(proposal)])
+    return await _detail(svc, principal, proposal)
+
+
+@router.post("/admin/proposals/{proposal_id}/items/{item_id}/resolve-website", response_model=ProposalDetail)
+async def resolve_website(
+    proposal_id: uuid.UUID,
+    item_id: uuid.UUID,
+    body: WebsiteResolution,
+    principal: Curator,
+    svc: Svc,
+    c: ContainerDep,
+) -> ProposalDetail:
+    """A website another vendor already owns: merge the two vendors, or keep it as a group website."""
+    proposal, merge = await svc.resolve_website(
+        proposal_id, item_id, body.action, body.keep, body.note, body.version
+    )
+    approved = [Approved.of(proposal)] + ([Approved.of(merge)] if merge else [])
+    await _after_approval(c, approved)
     return await _detail(svc, principal, proposal)
 
 

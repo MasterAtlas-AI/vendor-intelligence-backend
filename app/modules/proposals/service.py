@@ -25,13 +25,23 @@ from app.domain.enums import (
     ProposalStatus,
     VendorStatus,
 )
+from app.domain.normalization import registrable_domain
 from app.domain.principal import Principal
 from app.modules.audit.service import record_audit
 from app.modules.proposals.applier import Applier
 from app.modules.proposals.models import ApprovalHistory, KnowledgeProposal, ProposalItem
 from app.modules.proposals.payloads import validate_evidence, validate_payload
 from app.modules.proposals.schemas import ItemCounts, ProposalSummary
-from app.modules.vendors.models import Vendor
+from app.modules.vendors.models import Vendor, VendorDomain
+
+
+def _claims_website(item: ProposalItem) -> bool:
+    """Items that take a website for the vendor (refused when another vendor owns it)."""
+    return item.action == ProposalItemAction.ADD_DOMAIN or (
+        item.action == ProposalItemAction.UPDATE_VENDOR_FIELD
+        and item.payload.get("field") == "website"
+        and not item.payload.get("shared_domain")
+    )
 
 
 @dataclass
@@ -291,6 +301,56 @@ class ProposalService:
         await self.s.commit()
         return proposal
 
+    async def resolve_website(
+        self, proposal_id: uuid.UUID, item_id: uuid.UUID, action: str, keep: str, note: str, version: int
+    ) -> tuple[KnowledgeProposal, KnowledgeProposal | None]:
+        """An item whose website another vendor owns: merge the two vendors (they are the same company) or save the
+        website as a group website (a group company sharing its parent's site). Returns the proposal and, for a
+        merge, the merge proposal it raised and approved."""
+        proposal = await self.get(proposal_id, lock=True)
+        self._check_open(proposal, version)
+        item = next((i for i in proposal.items if i.id == item_id), None)
+        if item is None:
+            raise NotFound("No such item in this proposal")
+        if item.status != ProposalItemStatus.PENDING or not _claims_website(item):
+            raise Conflict("Only a pending website item can be resolved this way", code="item_decided")
+        domain = item.payload.get("domain") or registrable_domain(str(item.payload.get("value") or ""))
+        owner_id = await self.s.scalar(select(VendorDomain.vendor_id).where(VendorDomain.domain == domain))
+        subject_id = proposal.subject_vendor_id
+        item.payload = {k: v for k, v in item.payload.items() if not k.startswith("conflict")}
+        if action == "group_website" or owner_id is None or owner_id == subject_id:
+            if action == "group_website":
+                item.payload = {**item.payload, "shared_domain": True}
+            await self._decide(proposal, approve=[item.id], reject=[], note=note, auto=False)
+            await self.s.commit()
+            return proposal, None
+        if subject_id is None:
+            raise Conflict("Approve the vendor itself before merging it", code="vendor_first")
+        keep_id, drop_id = (subject_id, owner_id) if keep == "this" else (owner_id, subject_id)
+        kept, dropped = await self.s.get(Vendor, keep_id), await self.s.get(Vendor, drop_id)
+        if kept is None or dropped is None:
+            raise NotFound("Vendor not found")
+        merge = await self.submit(
+            ProposalKind.MERGE_VENDORS,
+            ProposalOrigin.MANUAL,
+            [NewItem(ProposalItemAction.MERGE_VENDOR, {
+                "duplicate_vendor_id": str(drop_id),
+                "reason": note or f"Same company: both claim {domain}",
+            })],
+            title=f"Merge {dropped.display_name} into {kept.display_name}",
+            subject_vendor_id=keep_id,
+            origin_user_id=self._actor_id,
+        )  # fmt: skip
+        await self._decide(merge, approve=[i.id for i in merge.items], reject=[], note=note, auto=False)
+        if keep == "this":  # the website moved here with the merge: the item now applies
+            await self._decide(proposal, approve=[item.id], reject=[], note=note, auto=False)
+        else:  # this vendor was folded into the website's owner, which already has it
+            await self._decide(
+                proposal, approve=[], reject=[item.id], note=f"Merged into {kept.display_name}", auto=False
+            )
+        await self.s.commit()
+        return proposal, merge
+
     async def reject(
         self, proposal_id: uuid.UUID, item_ids: list[uuid.UUID] | None, note: str, version: int
     ) -> KnowledgeProposal:
@@ -366,9 +426,29 @@ class ProposalService:
 
         applier = Applier(self.s)
         vendor_id = proposal.subject_vendor_id
+        bulk = len(approve_set) > 1
         for item_id in [i.id for i in proposal.items if i.id in approve_set]:  # create_vendor is always first
             item = by_id[item_id]
-            result = await applier.apply(item, vendor_id)
+            if bulk and _claims_website(item):
+                # "Approve all": a website another vendor already owns (e.g. a duplicate record of the same company)
+                # mustn't block every other fact. Leave that item pending, with the reason, for the curator to merge
+                # the vendors, save it as a group website, or reject it.
+                try:
+                    async with self.s.begin_nested():
+                        result = await applier.apply(item, vendor_id)
+                except Conflict as e:
+                    if e.code != "duplicate_vendor":
+                        raise
+                    other = (e.errors or [{}])[0]
+                    item.payload = {
+                        **item.payload,
+                        "conflict": e.detail or str(e),
+                        "conflict_vendor_id": other.get("other_vendor_id"),
+                        "conflict_vendor_name": other.get("other_vendor_name"),
+                    }
+                    continue
+            else:
+                result = await applier.apply(item, vendor_id)
             if item.action == ProposalItemAction.CREATE_VENDOR:
                 vendor_id = result.vendor_id
                 proposal.subject_vendor_id = vendor_id

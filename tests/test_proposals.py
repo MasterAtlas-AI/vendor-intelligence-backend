@@ -214,6 +214,90 @@ async def test_duplicate_website_is_refused_and_nothing_applied(
     )  # whole decision rolled back
 
 
+async def test_approve_all_skips_a_website_another_vendor_owns(client: AsyncClient, factory: Factory) -> None:
+    """ "Approve all pending": a website that belongs to another vendor stays pending with the reason, and the
+    proposal's other facts are applied."""
+    cur = await curator(factory)
+    tag = uuid.uuid4().hex[:6]
+    owner_domain = f"apave-{tag}-maitest.com"
+    ids = []
+    for name, domain in ((f"Apave One {tag}", owner_domain), (f"Apave Two {tag}", f"two-{tag}-maitest.com")):
+        p = (await client.post(ADMIN, json=new_vendor_body(name, domain), headers=cur.headers)).json()
+        r = await client.post(
+            f"{ADMIN}/{p['id']}/approve", json={"version": p["version"]}, headers=cur.headers
+        )
+        ids.append(r.json()["subject_vendor"]["id"])
+    body = {
+        "kind": "update_vendor",
+        "subject_vendor_id": ids[1],
+        "items": [
+            {"action": "add_domain", "payload": {"domain": owner_domain}},
+            {
+                "action": "add_service",
+                "payload": {"category_code": "repair.workshop", "name": "Technical inspection"},
+            },
+        ],
+    }
+    p = (await client.post(ADMIN, json=body, headers=cur.headers)).json()
+    r = await client.post(f"{ADMIN}/{p['id']}/approve", json={"version": p["version"]}, headers=cur.headers)
+    assert r.status_code == 200, r.text
+    after = r.json()
+    assert after["status"] == "pending_review" and after["counts"]["applied"] == 1
+    domain_item = next(i for i in after["items"] if i["action"] == "add_domain")
+    assert domain_item["status"] == "pending" and f"Apave One {tag}" in domain_item["payload"]["conflict"]
+
+    # Approving that item on its own still says why it can't be applied.
+    clash = await client.post(f"{ADMIN}/{p['id']}/approve", headers=cur.headers,
+                              json={"item_ids": [domain_item["id"]], "version": after["version"]})  # fmt: skip
+    assert clash.status_code == 409 and clash.json()["code"] == "duplicate_vendor"
+
+
+async def test_a_website_clash_is_resolved_by_merging_or_as_a_group_website(
+    client: AsyncClient, factory: Factory
+) -> None:
+    """From the clashing item: merge the two vendors (the proposal's vendor keeps the website), or keep the website as a
+    group website without taking it from its owner."""
+    cur = await curator(factory)
+    viewer = await factory.user(await factory.tenant(), ["viewer"])
+
+    async def setup(tag: str) -> tuple[str, str, str, dict]:  # type: ignore[type-arg]
+        owner_domain = f"apave-{tag}-maitest.com"
+        ids = []
+        for name, domain in ((f"Owner {tag}", owner_domain), (f"Subject {tag}", f"subj-{tag}-maitest.com")):
+            p = (await client.post(ADMIN, json=new_vendor_body(name, domain), headers=cur.headers)).json()
+            r = await client.post(
+                f"{ADMIN}/{p['id']}/approve", json={"version": p["version"]}, headers=cur.headers
+            )
+            ids.append(r.json()["subject_vendor"]["id"])
+        body = {"kind": "update_vendor", "subject_vendor_id": ids[1], "items": [
+            {"action": "add_domain", "payload": {"domain": owner_domain}},
+            {"action": "add_alias", "payload": {"alias": f"Alias {tag}"}},
+        ]}  # fmt: skip
+        p = (await client.post(ADMIN, json=body, headers=cur.headers)).json()
+        p = (await client.post(f"{ADMIN}/{p['id']}/approve", json={"version": p["version"]},
+                               headers=cur.headers)).json()  # fmt: skip
+        return ids[0], ids[1], owner_domain, p
+
+    owner, subject, domain, p = await setup(uuid.uuid4().hex[:6])
+    item = next(i for i in p["items"] if i["action"] == "add_domain")
+    r = await client.post(f"{ADMIN}/{p['id']}/items/{item['id']}/resolve-website", headers=cur.headers,
+                          json={"action": "merge", "keep": "this", "version": p["version"]})  # fmt: skip
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "approved" and r.json()["counts"]["applied"] == 2
+    kept = (await client.get(f"/api/v1/vendors/{subject}", headers=viewer.headers)).json()
+    assert domain in kept["domains"]
+    gone = await client.get(f"/api/v1/vendors/{owner}", headers=viewer.headers)
+    assert gone.status_code == 404 or gone.json()["status"] == "retired"
+
+    owner, subject, domain, p = await setup(uuid.uuid4().hex[:6])
+    item = next(i for i in p["items"] if i["action"] == "add_domain")
+    r = await client.post(f"{ADMIN}/{p['id']}/items/{item['id']}/resolve-website", headers=cur.headers,
+                          json={"action": "group_website", "version": p["version"]})  # fmt: skip
+    assert r.status_code == 200, r.text and r.json()["status"] == "approved"
+    still = (await client.get(f"/api/v1/vendors/{owner}", headers=viewer.headers)).json()
+    assert domain in still["domains"]  # the owner keeps its website
+
+
 async def test_update_proposal_is_idempotent_per_fact(client: AsyncClient, factory: Factory) -> None:
     cur = await curator(factory)
     tag = uuid.uuid4().hex[:6]

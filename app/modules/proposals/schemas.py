@@ -41,6 +41,18 @@ class ItemUpdate(BaseModel):
     version: int
 
 
+class WebsiteResolution(BaseModel):
+    """What to do with an item whose website another vendor already owns."""
+
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["merge", "group_website"]
+    # merge: which record stays ("this": the proposal's vendor, which takes the other's facts; "other": the website's
+    # owner, into which the proposal's vendor is folded)
+    keep: Literal["this", "other"] = "this"
+    note: str = Field(default="", max_length=2000)
+    version: int = Field(description="The proposal version you reviewed (optimistic locking)")
+
+
 class Decision(BaseModel):
     model_config = ConfigDict(extra="forbid")
     item_ids: list[uuid.UUID] | None = Field(
