@@ -92,6 +92,7 @@ def create_app(settings: Settings | None = None, container: Container | None = N
             "Authorization",
             "Content-Type",
             "X-API-Key",
+            "X-On-Behalf-Of",
             "X-Act-As-Tenant",
             "Idempotency-Key",
             "X-Request-ID",

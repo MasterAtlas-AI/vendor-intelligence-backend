@@ -45,6 +45,9 @@ class SearchFilters(BaseModel):
     # SOW 16.4: a factory in one of these countries; SOW 5.23: a service centre there, or service offered there
     factory_countries: list[str] = Field(default_factory=list, max_length=20)
     support_countries: list[str] = Field(default_factory=list, max_length=20)
+    # `countries` also matched by a factory, office or service centre there, not only the headquarters (the AI
+    # Assistant shows those apart, as global makers present in the country)
+    countries_with_sites: bool = False
 
 
 class SearchRequest(BaseModel):

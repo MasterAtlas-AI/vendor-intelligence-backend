@@ -154,6 +154,7 @@ class AiService:
         web_search: bool = False,
         allowed_domains: list[str] | None = None,
         max_searches: int | None = None,
+        search_depth: str | None = None,
         max_output_tokens: int | None = None,
         attempts: int | None = None,  # fewer retries for calls a person is waiting on
         **inputs: Any,
@@ -174,6 +175,7 @@ class AiService:
                 web_search=web_search,
                 allowed_domains=allowed_domains,
                 max_searches=max_searches,
+                search_depth=search_depth,
                 max_output_tokens=max_output_tokens,
                 reasoning_effort=prompt.reasoning_effort,
             )

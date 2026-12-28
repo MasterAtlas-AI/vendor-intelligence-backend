@@ -11,13 +11,25 @@ from app.db.mixins import Entity
 
 class AssistantConversation(Entity, Base):
     """A user's saved assistant chat, private to that user within the organization (RLS on the tenant, and every
-    query filters on the user). Platform staff outside an organization have tenant_id NULL, like search history."""
+    query filters on the user). Platform staff outside an organization have tenant_id NULL, like search history.
+
+    An app calling with an API key on behalf of its own users (SPE-Valvesheet: header X-On-Behalf-Of) owns chats by
+    (api_key_id, external_user): the app's user, as the app names them."""
 
     __tablename__ = "assistant_conversations"
-    __table_args__ = (Index("ix_assistant_conversations_user_updated", "tenant_id", "user_id", "updated_at"),)
+    __table_args__ = (
+        Index("ix_assistant_conversations_user_updated", "tenant_id", "user_id", "updated_at"),
+        Index("ix_assistant_conversations_external_updated", "api_key_id", "external_user", "updated_at"),
+        CheckConstraint(
+            "user_id IS NOT NULL OR (api_key_id IS NOT NULL AND external_user IS NOT NULL AND external_user <> '')",
+            name="owner",
+        ),
+    )
 
     tenant_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("tenants.id", ondelete="CASCADE"))
-    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    api_key_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("api_keys.id", ondelete="CASCADE"))
+    external_user: Mapped[str | None] = mapped_column(String(200))
     title: Mapped[str] = mapped_column(String(200))
 
 

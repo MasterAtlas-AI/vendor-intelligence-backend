@@ -44,7 +44,7 @@ class Settings(BaseSettings):
     openai_api_key: SecretStr | None = None
     openai_model: str = "gpt-5.4-mini"  # gpt-5-mini was retired by OpenAI in December 2026
     openai_base_url: str | None = None  # e.g. an Azure OpenAI or proxy endpoint
-    openai_timeout_seconds: float = 180.0
+    openai_timeout_seconds: float = 330.0  # the assistant's answer may run up to 12 deep web searches
     ai_max_retries: int = 3  # for rate limits, timeouts and 5xx; other errors fail at once
     # Prices used for cost metering, in US$. Check them against the provider's price list for `openai_model`.
     ai_price_input_per_mtok: float = 0.75

@@ -33,6 +33,8 @@ class CitedVendor(BaseModel):
     country: str | None
     avl_status: str | None  # the organization's own status, if the vendor is on its list
     sources: list[str] = Field(default_factory=list)  # web pages behind the facts used
+    # Based elsewhere, with a site in the country asked for ("Factory in Vadodara"): listed apart, after those based there
+    present_in: str | None = None
 
 
 class WebSource(BaseModel):
@@ -56,6 +58,8 @@ class WebVendor(BaseModel):
     source: WebSource  # the page that shows it
     known_vendor_id: uuid.UUID | None = None
     known_vendor_name: str | None = None
+    # Based elsewhere, with a site in the country asked for ("Factory in Vadodara"): listed apart, after those based there
+    present_in: str | None = None
 
 
 class ChatAction(BaseModel):
@@ -95,6 +99,14 @@ class DimensionScores(BaseModel):
     )
 
 
+class WebFinding(BaseModel):
+    """A page the web search returned for a vendor already on the shortlist, with what it shows the vendor offers."""
+
+    title: str
+    url: str
+    supplies: str = ""
+
+
 class ShortlistRow(BaseModel):
     vendor_id: uuid.UUID
     ref: str | None  # "V1" when the answer could cite it
@@ -119,6 +131,11 @@ class ShortlistRow(BaseModel):
     # isn't on record. Partial matches are listed apart: the gap may be missing data rather than a real lack.
     meets_requirements: bool = True
     missing: list[str] = Field(default_factory=list)
+    web_findings: list[WebFinding] = Field(
+        default_factory=list
+    )  # what this question's web search found for it
+    # Based elsewhere, with a site in the country asked for ("Factory in Vadodara"): listed apart, after those based there
+    present_in: str | None = None
 
 
 class CodeMatch(BaseModel):
@@ -277,11 +294,20 @@ class WebPage(BaseModel):
 class WebVendorFound(BaseModel):
     name: str
     website: str  # its own homepage, else empty
-    country: str  # where it is based, else empty
+    country: str  # where it is headquartered, else empty
+    presence: str  # when headquartered outside the countries asked for: its site there ("Factory in Vadodara"), else empty
     vendor_type: str  # OEM | Distributor | Stockist | Trader | Fabricator | System integrator | EPC | Service provider, or empty
     supplies: str  # what it makes or offers that fits the request (a few words)
     source_ref: str  # the W ref (from web_sources) of a page that shows it
     fit: str  # high | medium | low
+
+
+class WebSupplierSearch(BaseModel):
+    """One supplier search on the web from one angle (makers in the country, global makers' local sites, distributors),
+    run beside the answer so the web supplier list covers more than the answer's own few searches."""
+
+    web_sources: list[WebPage]
+    suppliers: list[WebVendorFound]
 
 
 class AssistantAnswer(BaseModel):

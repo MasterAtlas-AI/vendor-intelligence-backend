@@ -1,7 +1,7 @@
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Header, Query, status
 
 from app.api.deps import ContainerDep, SessionDep, require
 from app.domain.permissions import P
@@ -19,9 +19,20 @@ router = APIRouter(tags=["assistant"])
 
 
 def _svc(
-    session: SessionDep, principal: Annotated[Principal, Depends(require(P.SEARCH_RUN))], c: ContainerDep
+    session: SessionDep,
+    principal: Annotated[Principal, Depends(require(P.SEARCH_RUN))],
+    c: ContainerDep,
+    on_behalf_of: Annotated[
+        str | None,
+        Header(
+            alias="X-On-Behalf-Of",
+            max_length=200,
+            description="API keys only: the calling app's own user (e.g. their email). Their chats are saved and "
+            "listed for them alone; without it an API key keeps no chat history.",
+        ),
+    ] = None,
 ) -> AssistantService:
-    return AssistantService(session, principal, c.ai, c.sessionmaker)
+    return AssistantService(session, principal, c.ai, c.sessionmaker, on_behalf_of)
 
 
 Svc = Annotated[AssistantService, Depends(_svc)]

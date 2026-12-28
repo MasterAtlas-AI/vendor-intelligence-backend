@@ -10,8 +10,10 @@ from httpx import AsyncClient
 from app.ai.ports import AIError, AIRetryable, Citation, Usage
 from app.ai.providers.fake import FakeProvider
 from app.core.container import Container
+from app.domain.enums import ProposalItemAction
 from app.modules.assistant.schemas import AssistantAnswer, AssistantPlan
 from app.modules.assistant.service import AssistantService
+from app.modules.proposals.service import NewItem
 from app.modules.vendors.schemas import VendorDetail
 from tests.conftest import Factory
 from tests.test_search import _eq, _vendor
@@ -57,11 +59,11 @@ async def test_assistant_answers_from_the_knowledge_base(
                                 {"ref": "W2", "title": "Invented", "url": "https://invented-maitest.org/"}],
                 "web_vendors": [
                     {"name": f"Nordic Pumps {tag}", "website": "https://www.nordicpumps-maitest.com", "country": "Norway",
-                     "vendor_type": "OEM", "supplies": "BB3 barrel pumps", "source_ref": "W1", "fit": "high"},
-                    {"name": "Made-up Pumps", "website": "", "country": "", "vendor_type": "", "supplies": "pumps", "source_ref": "W2",
+                     "vendor_type": "OEM", "supplies": "BB3 barrel pumps", "presence": "", "source_ref": "W1", "fit": "high"},
+                    {"name": "Made-up Pumps", "website": "", "country": "", "vendor_type": "", "supplies": "pumps", "presence": "", "source_ref": "W2",
                      "fit": "low"},  # its page wasn't returned by the search: dropped
                     {"name": f"Fjord Barrel Pumps {tag}", "website": "", "country": "NO", "vendor_type": "maker", "supplies": "BB2 pumps",
-                     "source_ref": "W1", "fit": "high"},  # already on the shortlist: dropped
+                     "presence": "", "source_ref": "W1", "fit": "high"},  # already on the shortlist: dropped
                 ],
                 "follow_ups": ["Which of them hold ISO 9001?", "Do you want me to search the web for BB3 pumps?"],
                 "actions": [{"kind": "research_vendor", "ref": "V1", "website": "https://www.fjord-maitest.com",
@@ -406,5 +408,123 @@ async def test_question_about_a_vendor_lists_only_that_vendor(
         ids = [row["vendor_id"] for row in body["shortlist"]]
         assert ids[:2] == [str(main), str(branch)] and str(other) not in ids
         assert body["searched"] == []  # looked the vendor up; no shortlist search
+    finally:
+        container.ai.provider = previous
+
+
+async def test_api_key_app_saves_chats_per_its_own_user(
+    client: AsyncClient, factory: Factory, container: Container
+) -> None:
+    """An app calling with an API key (SPE-Valvesheet) names its user in X-On-Behalf-Of: each of its users gets their
+    own saved chats; without the header nothing is saved."""
+    fake = FakeProvider(usage=Usage(model="fake-model", input_tokens=10, output_tokens=5))
+    fake.on(AssistantPlan, lambda _: {"intent": "knowledge_question", "search_queries": [], "vendor_names": [],
+                                      "my_vendors_only": False})  # fmt: skip
+    fake.on(AssistantAnswer, lambda _: {"answer": "Answer", "cited_refs": [], "web_sources": [], "web_vendors": [],
+                                        "follow_ups": [], "actions": []})  # fmt: skip
+    previous, container.ai.provider = container.ai.provider, fake
+    try:
+        admin = await factory.user(await factory.tenant(), ["tenant_admin"])
+        created = await client.post(f"{API}/api-keys", headers=admin.headers,
+                                    json={"name": "Valvesheet", "scopes": ["search:run", "vendor:read"]})  # fmt: skip
+        assert created.status_code == 201, created.text
+        key = created.json()["key"]
+        rajeev = {"X-API-Key": key, "X-On-Behalf-Of": "Rajeev@Example.com"}
+        priya = {"X-API-Key": key, "X-On-Behalf-Of": "priya@example.com"}
+        ask = {"messages": [{"role": "user", "content": "control valve 8 inch in India"}]}
+
+        r = await client.post(f"{API}/assistant/chat", headers=rajeev, json=ask)
+        assert r.status_code == 200, r.text
+        chat_id = r.json()["conversation_id"]
+        assert chat_id
+        follow = {**ask, "conversation_id": chat_id}
+        assert (await client.post(f"{API}/assistant/chat", headers=rajeev, json=follow)).status_code == 200
+
+        same_user = {"X-API-Key": key, "X-On-Behalf-Of": " rajeev@example.com "}  # names are matched loosely
+        listed = (await client.get(f"{API}/assistant/conversations", headers=same_user)).json()
+        assert [c["id"] for c in listed] == [chat_id]
+        opened = (await client.get(f"{API}/assistant/conversations/{chat_id}", headers=rajeev)).json()
+        assert len(opened["messages"]) == 4
+
+        assert (await client.get(f"{API}/assistant/conversations", headers=priya)).json() == []
+        assert (
+            await client.get(f"{API}/assistant/conversations/{chat_id}", headers=priya)
+        ).status_code == 404
+        assert (await client.post(f"{API}/assistant/chat", headers=priya, json=follow)).status_code == 404
+
+        # A greeting has no word long enough to search documents by; it must still be answered, not fail.
+        hi = await client.post(
+            f"{API}/assistant/chat", headers=priya, json={"messages": [{"role": "user", "content": "hi"}]}
+        )
+        assert hi.status_code == 200, hi.text
+
+        anonymous = await client.post(f"{API}/assistant/chat", headers={"X-API-Key": key}, json=ask)
+        assert anonymous.status_code == 200 and anonymous.json()["conversation_id"] is None
+        assert (await client.get(f"{API}/assistant/conversations", headers={"X-API-Key": key})).json() == []
+
+        assert (
+            await client.delete(f"{API}/assistant/conversations/{chat_id}", headers=rajeev)
+        ).status_code == 204
+        assert (await client.get(f"{API}/assistant/conversations", headers=rajeev)).json() == []
+    finally:
+        container.ai.provider = previous
+
+
+async def test_a_country_lists_local_vendors_first_then_global_makers_with_a_site_there(
+    client: AsyncClient, factory: Factory, container: Container
+) -> None:
+    """ "Control valves in India": companies headquartered in India first; makers headquartered elsewhere with a
+    factory or office in India follow, marked with that site; makers with nothing in India are left out. The web
+    supplier list is grouped the same way."""
+    tag = uuid.uuid4().hex[:6]
+    local = await _vendor(
+        container, f"Pune Control Valves {tag}", "IN", [_eq("valves.control", "Globe control valves")]
+    )
+    global_maker = await _vendor(container, f"Atlantic Valve Corp {tag}", "US", [
+        _eq("valves.control", "Control valves"),
+        NewItem(ProposalItemAction.ADD_LOCATION, {"location_type": "factory", "city": "Vadodara", "country": "IN"}),
+    ])  # fmt: skip
+    absent = await _vendor(
+        container, f"Rhine Control Valves {tag}", "DE", [_eq("valves.control", "Control valves")]
+    )
+
+    fake = FakeProvider(usage=Usage(model="fake-model", input_tokens=10, output_tokens=5))
+    fake.on(AssistantPlan, lambda _: {"intent": "find_vendors", "search_queries": [f"control valves {tag}"],
+                                      "vendor_names": [], "my_vendors_only": False})  # fmt: skip
+
+    def answer(text: str) -> dict[str, Any]:
+        assert "based_elsewhere_with_site_here" in text and "Factory in Vadodara" in text
+        return {"answer": "Control valve makers in India.", "cited_refs": [],
+                "web_sources": [{"ref": "W1", "title": "Valves", "url": "https://www.valves-maitest.com/list"}],
+                "web_vendors": [
+                    {"name": f"Global Flow {tag}", "website": "", "country": "United States", "vendor_type": "OEM",
+                     "supplies": "control valves", "presence": "Factory in Chennai", "source_ref": "W1", "fit": "high"},
+                    {"name": f"Bharat Valves {tag}", "website": "", "country": "India", "vendor_type": "OEM",
+                     "supplies": "control valves", "presence": "", "source_ref": "W1", "fit": "medium"},
+                    {"name": f"Far Away Valves {tag}", "website": "", "country": "Japan", "vendor_type": "OEM",
+                     "supplies": "control valves", "presence": "", "source_ref": "W1", "fit": "high"},
+                ],
+                "follow_ups": [], "actions": []}  # fmt: skip
+
+    fake.on(AssistantAnswer, answer)
+    fake.citations = [Citation(url="https://www.valves-maitest.com/list", title="Valves")]
+    previous, container.ai.provider = container.ai.provider, fake
+    try:
+        engineer = await factory.user(await factory.tenant(), ["engineer"])
+        r = await client.post(f"{API}/assistant/chat", headers=engineer.headers,
+                              json={"messages": [{"role": "user", "content": "control valves in India"}]})  # fmt: skip
+        assert r.status_code == 200, r.text
+        body = r.json()
+        rows = [(row["vendor_id"], row["present_in"]) for row in body["shortlist"]]
+        ids = [vid for vid, _ in rows]
+        assert str(absent) not in ids
+        assert ids.index(str(local)) < ids.index(str(global_maker))
+        assert dict(rows)[str(local)] is None and dict(rows)[str(global_maker)] == "Factory in Vadodara"
+        assert [(w["name"], w["present_in"]) for w in body["web_vendors"]] == [
+            (f"Bharat Valves {tag}", None),
+            (f"Global Flow {tag}", "Factory in Chennai"),
+        ]
+        answer_call = next(c for c in fake.calls if c.schema == "AssistantAnswer")
+        assert answer_call.web_search
     finally:
         container.ai.provider = previous

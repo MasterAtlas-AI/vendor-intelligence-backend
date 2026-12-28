@@ -34,12 +34,12 @@ from app.ai.ports import AIError, Citation, LLMResult
 from app.ai.service import AINotAvailable, AiService, CallContext
 from app.core.exceptions import NotFound
 from app.db.session import open_session
-from app.domain.enums import AvlStatus, VendorStatus
+from app.domain.enums import AvlStatus, LocationType, VendorStatus
 from app.domain.normalization import normalize_country, normalize_name, normalize_website, registrable_domain
 from app.domain.permissions import P
 from app.domain.principal import Principal
 from app.modules.assistant.models import AssistantConversation, AssistantMessage
-from app.modules.assistant.prompts import ANSWER, PLAN
+from app.modules.assistant.prompts import ANSWER, PLAN, WEB_SUPPLIERS
 from app.modules.assistant.schemas import (
     AgentStep,
     AssistantAnswer,
@@ -57,8 +57,10 @@ from app.modules.assistant.schemas import (
     SavedMessage,
     ShortlistRow,
     SuggestedAction,
+    WebFinding,
     WebPage,
     WebSource,
+    WebSupplierSearch,
     WebVendor,
     WebVendorFound,
 )
@@ -94,7 +96,8 @@ HITS_PER_SEARCH = 50  # every match a search returns (the search's own maximum)
 MAX_RECORDS = 99  # every matched vendor is loaded and scored (refs run V1..V99)
 AI_RECORDS = 25  # the best-matching of them are sent to the AI in full; the rest are scored in the app only
 PARALLEL = 12  # searches / record loads run at once, each on its own connection
-WEB_SEARCHES = 4  # web searches the answer may run
+WEB_SEARCHES = 12  # web searches the answer may run (OEMs, distributors, the country asked for, offshore...)
+WEB_DEPTH = "high"  # how much of each result page the web search reads
 HISTORY_MESSAGES = 10
 REF = re.compile(r"\[(V\d{1,2})\]")
 WEB_REF = re.compile(r"\[(W\d{1,2})\]")
@@ -121,7 +124,9 @@ PO_STOPWORDS = frozenset(
 DOCUMENTS = 5
 HISTORY_LINES = 10
 WEB_PAGES = 99  # web pages the answer and the web-supplier list may point at
-WEB_VENDORS = 50  # suppliers found on the web, beyond the shortlist
+WEB_VENDORS = 80  # suppliers found on the web, beyond the shortlist
+SUPPLIER_SEARCHES = 5  # web searches each supplier search (one per angle, run beside the answer) may run
+WEB_FINDINGS = 3  # pages kept per shortlisted vendor that the web search also found
 # What a web supplier is, as the answer prompt names them (anything else is left blank rather than guessed).
 VENDOR_TYPES = {
     t.lower(): t
@@ -206,6 +211,49 @@ def _title(question: str) -> str:
     if len(text) <= TITLE_CHARS:
         return text
     return text[:TITLE_CHARS].rsplit(" ", 1)[0].rstrip(",.;:") + "…"
+
+
+_SITE_LABELS = {
+    LocationType.HQ: "Head office",
+    LocationType.FACTORY: "Factory",
+    LocationType.SERVICE_CENTER: "Service centre",
+    LocationType.SALES: "Sales office",
+    LocationType.RND: "R&D centre",
+    LocationType.OTHER: "Office",
+}
+
+
+def _presence(sites: list[Any]) -> str:
+    """A vendor's sites in the country asked for, in a few words: factories first ("Factory in Vadodara; Sales office
+    in Mumbai")."""
+    order = [LocationType.FACTORY, LocationType.SERVICE_CENTER, LocationType.HQ, LocationType.SALES,
+             LocationType.RND, LocationType.OTHER]  # fmt: skip
+    ranked = sorted(
+        sites, key=lambda loc: order.index(loc.location_type) if loc.location_type in order else 9
+    )
+    parts = list(
+        dict.fromkeys(
+            f"{_SITE_LABELS.get(loc.location_type, 'Office')} in {loc.city or loc.country}" for loc in ranked
+        )
+    )
+    return "; ".join(parts[:3])[:120]
+
+
+def _supplier_angles(countries: list[str]) -> list[str]:
+    """The angles the supplier searches cover, one search each, so the web list isn't limited to what the answer's own
+    searches happen to turn up."""
+    if countries:
+        where = ", ".join(countries)
+        return [
+            f"manufacturers headquartered in {where}",
+            f"global manufacturers headquartered elsewhere with their own factory, office or service centre in {where}",
+            f"authorized distributors, stockists and local suppliers in {where}",
+        ]
+    return [
+        "original equipment manufacturers (OEMs), global and regional",
+        "specialist and niche manufacturers, including licensed and regional builders",
+        "authorized distributors, stockists and packagers",
+    ]
 
 
 def _record(
@@ -320,7 +368,7 @@ def _mentions(v: VendorDetail, words: re.Pattern[str] | None) -> bool:
     return bool(words.search(v.description or "")) or any(words.search(x.name or "") for x in v.services)
 
 
-ANSWER_SECONDS = 240  # the answer with web search; past this, it is written from the records alone
+ANSWER_SECONDS = 320  # the answer with web search; past this, it is written from the records alone
 # Where the AI sometimes spills its output fields into the answer text ("cited_refs: [...]", "web_vendors: [...]").
 FIELD_SPILL = re.compile(
     r"^\s*(cited_refs|web_sources|web_vendors|follow_ups|actions)\s*:|^\s*actions you can take\b", re.I | re.M
@@ -712,9 +760,13 @@ class AssistantService:
         principal: Principal,
         ai: AiService,
         sessionmaker: async_sessionmaker[AsyncSession] | None = None,
+        on_behalf_of: str | None = None,
     ) -> None:
         self.s = session
         self.principal = principal
+        # An API-key caller's own user (X-On-Behalf-Of): their chats are saved and listed for them alone.
+        who = (on_behalf_of or "").strip().lower()[:200]
+        self.external_user = who if principal.kind == "api_key" and who else None
         self.ai = ai
         self.sm = sessionmaker  # lets look-ups run side by side; without it they run one by one
 
@@ -865,7 +917,9 @@ class AssistantService:
                     func.count(),
                 )
                 .where(*conds)
-                .group_by(func.upper(ProcurementRecord.vendor_name))  # "EMERSON ..." and "Emerson ..." are one
+                .group_by(
+                    func.upper(ProcurementRecord.vendor_name)
+                )  # "EMERSON ..." and "Emerson ..." are one
                 .order_by(func.count(func.distinct(ProcurementRecord.po_number)).desc(), func.count().desc())
                 .limit(8)
             )
@@ -1024,6 +1078,7 @@ class AssistantService:
             my_vendors_only=own_only,
             avl_status=[AvlStatus.APPROVED] if approved_only else [],
             countries=countries,
+            countries_with_sites=True,  # makers based elsewhere with a site there are shown apart, below
         )
         searched = [q.strip() for q in plan.search_queries if q.strip()][:MAX_SEARCHES]
         # Vendors for one of the organization's codes ("approved vendor for material code INEBSW213161A"): no vendor
@@ -1103,19 +1158,24 @@ class AssistantService:
                 return None
 
         details = [d for d in await self._each(ordered[:MAX_RECORDS], load) if d is not None]
+        present: dict[uuid.UUID, str] = {}  # vendors based elsewhere -> their site in the country asked for
         if countries:
-            # A country asked for: vendors headquartered there. A sales office there doesn't count ("ball valve
-            # vendors in Singapore" shouldn't list an Italian maker with a Singapore office); a site counts only
-            # when the headquarters country isn't on record. Vendors named in the question are kept.
+            # A country asked for: vendors headquartered there first ("ball valve vendors in Singapore" leads with
+            # Singapore companies). Makers based elsewhere with a factory, office or service centre there follow,
+            # apart, as global makers present in the country (Emerson for "control valves in India"). A site counts
+            # as "based there" only when the headquarters country isn't on record. Named vendors are kept.
             keep = set(countries)
             named = {v.id for v in previous} | set(await self._vendors_named(plan.vendor_names))
-            details = [
-                d
-                for d in details
-                if d.id in named
-                or d.hq_country in keep
-                or (not d.hq_country and any(loc.country in keep for loc in d.locations))
-            ]
+            based: list[VendorDetail] = []
+            elsewhere: list[VendorDetail] = []
+            for d in details:
+                sites = [loc for loc in d.locations if loc.country in keep]
+                if d.id in named or d.hq_country in keep or (not d.hq_country and sites):
+                    based.append(d)
+                elif sites:
+                    elsewhere.append(d)
+                    present[d.id] = _presence(sites)
+            details = based + elsewhere
         named_ids = {v.id for v in previous} | set(await self._vendors_named(plan.vendor_names))
         equipment_words = await self._equipment_words(intents, asked)
         off_topic = [
@@ -1150,9 +1210,15 @@ class AssistantService:
                 if vid in fits:
                     rest = _fit(next(d for d in details if d.id == vid), without_equipment, labels)
                     fits[vid] = Fit(1.0, rest.standards, rest.missing)
-        details.sort(key=lambda d: bool(fits[d.id].missing))  # stable: search order kept within each group
+        # Stable: search order kept within each group; based in the country first, then full matches first.
+        details.sort(key=lambda d: (d.id in present, bool(fits[d.id].missing)))
         refs = {f"V{i}": v for i, v in enumerate(details, start=1)}
         scope = [f"in {', '.join(countries)}"] if countries else []
+        if present:
+            scope.append(
+                f"{len(present)} global maker{'s' if len(present) != 1 else ''} based elsewhere with a site there, "
+                "listed after those based there"
+            )
         if off_topic:
             scope.append(f"{len(off_topic)} without a matching product left out")
         scope += (
@@ -1259,6 +1325,7 @@ class AssistantService:
         await self._release()
         records = [
             _record(ref, v, controls.share_private_data, our_history.get(v.id), fits[v.id])
+            | ({"based_elsewhere_with_site_here": present[v.id]} if v.id in present else {})
             for ref, v in list(refs.items())[:AI_RECORDS]
         ]
 
@@ -1269,6 +1336,7 @@ class AssistantService:
                 self._call,
                 web_search=with_web,
                 max_searches=WEB_SEARCHES,
+                search_depth=WEB_DEPTH,
                 attempts=1 if with_web else 2,
                 allowed_domains=controls.allowed_domains(),
                 conversation=conversation,
@@ -1280,26 +1348,65 @@ class AssistantService:
                 purchase_orders=[_po_record(ref, r, name) for ref, (r, name) in shared_pos.items()],
             )
 
+        async def supplier_search(angle: str) -> LLMResult[WebSupplierSearch] | None:
+            try:
+                return await asyncio.wait_for(
+                    self.ai.run(
+                        WEB_SUPPLIERS,
+                        WebSupplierSearch,
+                        self._call,
+                        web_search=True,
+                        max_searches=SUPPLIER_SEARCHES,
+                        search_depth=WEB_DEPTH,
+                        attempts=1,
+                        allowed_domains=controls.allowed_domains(),
+                        question=question[:1000],
+                        countries=", ".join(countries) or "none (search globally)",
+                        angle=angle,
+                    ),
+                    ANSWER_SECONDS,
+                )
+            except (TimeoutError, AIError) as exc:
+                log.warning("assistant.supplier_search_failed", angle=angle, error=str(exc)[:200])
+                return None
+
+        # Looking for vendors: supplier searches from several angles run beside the answer, so the web supplier list
+        # covers more than the answer's own few searches.
+        searching = (
+            [asyncio.create_task(supplier_search(a)) for a in _supplier_angles(countries)]
+            if web and plan.intent == "find_vendors"
+            else []
+        )
         try:
-            answered = await asyncio.wait_for(
-                write(web, "; ".join(asked_for)), ANSWER_SECONDS if web else None
-            )
-        except (TimeoutError, AIError) as exc:
-            if not web:
-                raise
-            # The web search ran long or failed: answer from the records now rather than keep the user waiting.
-            log.warning("assistant.web_answer_failed", error=str(exc)[:200])
-            web = False
-            asked_for[-1] = "web search: off"
-            answered = await write(False, "; ".join(asked_for))
+            try:
+                answered = await asyncio.wait_for(
+                    write(web, "; ".join(asked_for)), ANSWER_SECONDS if web else None
+                )
+            except (TimeoutError, AIError) as exc:
+                if not web:
+                    raise
+                # The web search ran long or failed: answer from the records now rather than keep the user waiting.
+                log.warning("assistant.web_answer_failed", error=str(exc)[:200])
+                web = False
+                asked_for[-1] = "web search: off"
+                answered = await write(False, "; ".join(asked_for))
+            more = [r for r in await asyncio.gather(*searching) if r is not None]
+        except BaseException:
+            for t in searching:
+                t.cancel()
+            raise
         answer = answered.output
         pages, renamed = self._web_pages(answer.web_sources, answered.citations)
         answer = _repair(answer, renamed)
-        web_vendors = (
-            await self._web_vendors(answer.web_vendors, pages, answered.citations, refs, countries)
-            if web and plan.intent in ("find_vendors", "compare", "knowledge_question")
-            else []
-        )
+        batches: list[tuple[list[WebVendorFound], dict[str, WebSource], list[Citation]]] = []
+        if web and plan.intent in ("find_vendors", "compare", "knowledge_question"):
+            batches.append((answer.web_vendors, pages, answered.citations))
+        for found in more:
+            # Their pages aren't cited in the answer: no W ref, so they never clash with the answer's own refs.
+            found_pages, _ = self._web_pages(found.output.web_sources, found.citations)
+            found_pages = {k: p.model_copy(update={"ref": ""}) for k, p in found_pages.items()}
+            batches.append((found.output.suppliers, found_pages, found.citations))
+        web_vendors, findings = await self._web_vendors(batches, refs, countries)
         text, removed = self._ground(
             _strip_links(answer.answer), refs, pages, {**shared, **shared_docs, **shared_codes, **shared_pos}
         )
@@ -1318,7 +1425,8 @@ class AssistantService:
             "Search the web and write the answer" if web else "Write the answer",
             (f"{len(web_cited)} web page{'s' if len(web_cited) != 1 else ''} cited, " if web else "")
             + (
-                f"{len(web_vendors)} more supplier{'s' if len(web_vendors) != 1 else ''} found on the web, "
+                f"{len(web_vendors)} more supplier{'s' if len(web_vendors) != 1 else ''} found on the web"
+                + (f" ({len(more) + 1} searches from different angles), " if more else ", ")
                 if web_vendors
                 else ""
             )
@@ -1340,6 +1448,8 @@ class AssistantService:
             ]
         )
         for row in shortlist:
+            row.present_in = present.get(row.vendor_id)
+            row.web_findings = findings.get(row.vendor_id, [])
             if row.vendor_id in bought:
                 row.matched = [bought[row.vendor_id], *row.matched][:4]
         if shortlist:
@@ -1361,7 +1471,10 @@ class AssistantService:
                 }.values()
             ),
             web_vendors=web_vendors,
-            vendors=[self._cited(r, refs[r]) for r in cited],
+            vendors=[
+                self._cited(r, refs[r]).model_copy(update={"present_in": present.get(refs[r].id)})
+                for r in cited
+            ],
             follow_ups=[
                 f.strip()[:200] for f in answer.follow_ups if f.strip() and not OFFER.match(f.strip())
             ][:3],
@@ -1488,9 +1601,28 @@ class AssistantService:
 
     # ------------------------------------------------------------------ saved chats
 
+    def _mine(self) -> Any:
+        """Who owns the caller's chats: the signed-in user, or an API key's user (X-On-Behalf-Of); None when
+        neither (an API key with no user named keeps no history)."""
+        if self.principal.user_id is not None:
+            return AssistantConversation.user_id == self.principal.user_id
+        if self.external_user:
+            return and_(
+                AssistantConversation.api_key_id == self.principal.id,
+                AssistantConversation.external_user == self.external_user,
+            )
+        return None
+
     async def _owned(self, conversation_id: uuid.UUID) -> AssistantConversation:
-        row = await self.s.get(AssistantConversation, conversation_id)
-        if row is None or self.principal.user_id is None or row.user_id != self.principal.user_id:
+        mine = self._mine()
+        row = (
+            await self.s.scalar(
+                select(AssistantConversation).where(AssistantConversation.id == conversation_id, mine)
+            )
+            if mine is not None
+            else None
+        )
+        if row is None:
             raise NotFound("Chat not found")
         return row
 
@@ -1498,12 +1630,16 @@ class AssistantService:
         self, saved: AssistantConversation | None, question: str, reply: ChatResponse
     ) -> ChatResponse:
         """Adds the question and its answer to the user's chat (a new one if none was given). API keys have no
-        user, so their chats aren't saved."""
-        if self.principal.user_id is None:
+        user of their own, so their chats are saved only for the app user they name (X-On-Behalf-Of)."""
+        if self._mine() is None:
             return reply
         if saved is None:
             saved = AssistantConversation(
-                tenant_id=self.principal.tenant_id, user_id=self.principal.user_id, title=_title(question)
+                tenant_id=self.principal.tenant_id,
+                user_id=self.principal.user_id,
+                api_key_id=self.principal.id if self.external_user else None,
+                external_user=self.external_user,
+                title=_title(question),
             )
             self.s.add(saved)
             await self.s.flush()
@@ -1518,10 +1654,13 @@ class AssistantService:
         return reply
 
     async def conversations(self, limit: int) -> list[AssistantConversation]:
+        mine = self._mine()
+        if mine is None:
+            return []
         return list(
             await self.s.scalars(
                 select(AssistantConversation)
-                .where(AssistantConversation.user_id == self.principal.user_id)
+                .where(mine)
                 .order_by(AssistantConversation.updated_at.desc())
                 .limit(limit)
             )
@@ -1598,60 +1737,83 @@ class AssistantService:
 
     async def _web_vendors(
         self,
-        found: list[WebVendorFound],
-        pages: dict[str, WebSource],
-        citations: list[Citation],
+        batches: list[tuple[list[WebVendorFound], dict[str, WebSource], list[Citation]]],
         refs: dict[str, VendorDetail],
         countries: list[str] | None = None,
-    ) -> list[WebVendor]:
-        """Suppliers the web search found beyond the shortlist. Each must point at a page the search returned (or have
-        its own site among them); ones already shortlisted are dropped, ones already in the knowledge base are linked."""
-        searched = {registrable_domain(c.url) for c in citations} - {None}
-        shortlisted_names = {normalize_name(v.display_name) for v in refs.values()}
-        shortlisted_domains = {registrable_domain(v.website) for v in refs.values() if v.website} - {None}
+    ) -> tuple[list[WebVendor], dict[uuid.UUID, list[WebFinding]]]:
+        """Suppliers the web searches found beyond the shortlist, from the answer and each supplier search (its
+        suppliers, the pages it returned, its citations). Each must point at a page its search returned (or have its own
+        site among them); ones in the knowledge base are linked. Ones already on the shortlist aren't listed again:
+        what the web shows about them is returned per vendor instead, to show on their shortlist rows."""
+        by_name = {normalize_name(v.display_name): v.id for v in refs.values()}
+        by_domain = {
+            d: v.id for v in refs.values() if v.website and (d := registrable_domain(v.website)) is not None
+        }
+        shortlisted = {v.id for v in refs.values()}
         out: list[WebVendor] = []
+        findings: dict[uuid.UUID, list[WebFinding]] = {}
         seen: set[str] = set()
-        for f in found[: WEB_VENDORS * 2]:
-            name = _clean_name(f.name)
-            key = normalize_name(name)
-            if len(key) < 2 or key in seen or key in shortlisted_names:
-                continue
-            site = normalize_website(f.website.strip()) if f.website.strip() else None
-            domain = registrable_domain(site) if site else None
-            if domain and domain in shortlisted_domains:
-                continue
-            if domain and domain in GENERIC_WEB_DOMAINS:
-                continue  # a marketplace or directory page, not the supplier's own site
-            page = pages.get(f.source_ref.strip().strip("[]"))
-            if page is None:
-                if not domain or domain not in searched:
-                    continue  # nothing the search returned shows this supplier
-                page = WebSource(ref="", title=name, url=site or f"https://{domain}")
-            country = (normalize_country(f.country) or f.country.strip()[:60]) if f.country.strip() else None
-            if countries and country and country not in countries:
-                continue  # based elsewhere than the country asked for
-            known = await self._known_vendor(key, domain)
-            if known and known[0] in {v.id for v in refs.values()}:
-                continue
-            seen.add(key)
-            fit = f.fit.strip().lower()
-            out.append(
-                WebVendor(
-                    name=name,
-                    website=site,
-                    country=country,
-                    vendor_type=VENDOR_TYPES.get(f.vendor_type.strip().lower()),
-                    supplies=" ".join(f.supplies.split())[:200],
-                    fit=fit if fit in ("high", "medium", "low") else "medium",
-                    source=page,
-                    known_vendor_id=known[0] if known else None,
-                    known_vendor_name=known[1] if known else None,
+
+        def found_for(vid: uuid.UUID, page: WebSource, supplies: str) -> None:
+            have = findings.setdefault(vid, [])
+            if len(have) < WEB_FINDINGS and page.url not in {f.url for f in have}:
+                have.append(WebFinding(title=page.title[:200], url=page.url, supplies=supplies))
+
+        for found, pages, citations in batches:
+            searched = {registrable_domain(c.url) for c in citations} - {None}
+            for f in found[: WEB_VENDORS * 2]:
+                name = _clean_name(f.name)
+                key = normalize_name(name)
+                if len(key) < 2 or key in seen:
+                    continue
+                site = normalize_website(f.website.strip()) if f.website.strip() else None
+                domain = registrable_domain(site) if site else None
+                if domain and domain in GENERIC_WEB_DOMAINS:
+                    continue  # a marketplace or directory page, not the supplier's own site
+                page = pages.get(f.source_ref.strip().strip("[]"))
+                if page is None:
+                    if not domain or domain not in searched:
+                        continue  # nothing the search returned shows this supplier
+                    page = WebSource(ref="", title=name, url=site or f"https://{domain}")
+                supplies = " ".join(f.supplies.split())[:200]
+                on_list = by_name.get(key) or (by_domain.get(domain) if domain else None)
+                if on_list:
+                    found_for(on_list, page, supplies)
+                    continue
+                country = (
+                    (normalize_country(f.country) or f.country.strip()[:60]) if f.country.strip() else None
                 )
-            )
+                presence = " ".join(f.presence.split())[:120] or None
+                if countries and country and country not in countries and not presence:
+                    continue  # based elsewhere than the country asked for, with no site shown there
+                if not (countries and country and country not in countries):
+                    presence = None  # based there (or no country asked): nothing to set apart
+                known = await self._known_vendor(key, domain)
+                if known and known[0] in shortlisted:
+                    found_for(known[0], page, supplies)
+                    continue
+                seen.add(key)
+                fit = f.fit.strip().lower()
+                out.append(
+                    WebVendor(
+                        name=name,
+                        website=site,
+                        country=country,
+                        vendor_type=VENDOR_TYPES.get(f.vendor_type.strip().lower()),
+                        supplies=supplies,
+                        fit=fit if fit in ("high", "medium", "low") else "medium",
+                        source=page,
+                        known_vendor_id=known[0] if known else None,
+                        known_vendor_name=known[1] if known else None,
+                        present_in=presence,
+                    )
+                )
+                if len(out) >= WEB_VENDORS:
+                    break
             if len(out) >= WEB_VENDORS:
                 break
         order = {"high": 0, "medium": 1, "low": 2}
-        return sorted(out, key=lambda w: order[w.fit])
+        return sorted(out, key=lambda w: (w.present_in is not None, order[w.fit])), findings
 
     async def _labels(self, req: SearchIntent | None) -> dict[str, str]:
         """Display names for the requirement's codes ("pumps.centrifugal.api610.bb2" -> "BB2"), and for the broader

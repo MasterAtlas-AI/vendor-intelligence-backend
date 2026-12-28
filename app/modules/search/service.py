@@ -530,7 +530,13 @@ class SearchService:
         if not ids:
             return []
         stmt = select(Vendor).where(Vendor.id.in_(ids), Vendor.status == VendorStatus.ACTIVE)
-        if filters.countries:
+        if filters.countries and filters.countries_with_sites:
+            sites = select(VendorLocation.vendor_id).where(
+                VendorLocation.country.in_(_codes(filters.countries)),
+                VendorLocation.status == FactStatus.APPROVED,
+            )
+            stmt = stmt.where(or_(Vendor.hq_country.in_(filters.countries), Vendor.id.in_(sites)))
+        elif filters.countries:
             stmt = stmt.where(Vendor.hq_country.in_(filters.countries))
         if filters.factory_countries:
             stmt = stmt.where(

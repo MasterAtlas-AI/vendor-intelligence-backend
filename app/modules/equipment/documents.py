@@ -268,7 +268,9 @@ def _query(text: str, any_word: bool) -> ColumnElement[Any]:
     if not any_word:
         return func.websearch_to_tsquery("english", text)
     words = list(dict.fromkeys(w.lower() for w in re.findall(r"[A-Za-z0-9]{3,}", text)))[:16]
-    return func.to_tsquery("english", " | ".join(words) or "''")
+    if not words:  # e.g. "hi": an empty query matches nothing (to_tsquery would reject it)
+        return func.plainto_tsquery("english", "")
+    return func.to_tsquery("english", " | ".join(words))
 
 
 async def find_documents(

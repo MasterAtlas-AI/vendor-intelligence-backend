@@ -123,12 +123,16 @@ class OpenAIProvider:
         web_search: bool = False,
         allowed_domains: list[str] | None = None,
         max_searches: int | None = None,
+        search_depth: str | None = None,
         max_output_tokens: int | None = None,
         reasoning_effort: str | None = None,
     ) -> LLMResult[T]:
         tools: list[dict[str, Any]] = []
         if web_search:
-            tool: dict[str, Any] = {"type": "web_search", "search_context_size": self.search_context_size}
+            tool: dict[str, Any] = {
+                "type": "web_search",
+                "search_context_size": search_depth or self.search_context_size,
+            }
             if allowed_domains:
                 tool["filters"] = {"allowed_domains": allowed_domains}
             tools.append(tool)
