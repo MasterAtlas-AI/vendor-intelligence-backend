@@ -1605,6 +1605,13 @@ class AssistantService:
         """Who owns the caller's chats: the signed-in user, or an API key's user (X-On-Behalf-Of); None when
         neither (an API key with no user named keeps no history)."""
         if self.principal.user_id is not None:
+            # Also the chats an app saved for them by email before they signed in through it (SPE-Valvesheet).
+            email = (self.principal.email or "").lower()
+            if email:
+                return or_(
+                    AssistantConversation.user_id == self.principal.user_id,
+                    AssistantConversation.external_user == email,
+                )
             return AssistantConversation.user_id == self.principal.user_id
         if self.external_user:
             return and_(

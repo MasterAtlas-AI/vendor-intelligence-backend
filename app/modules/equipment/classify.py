@@ -418,6 +418,41 @@ RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (_rx(r"expansion joints?", r"bellows"), "piping.expansion_joints"),
     (_rx(r"hoses?", r"flexible (?:hoses?|pipes?|jumpers?)"), "piping.flexible_pipe"),
     (_rx(r"pipes?", r"piping", r"spools?"), "piping.pipe"),
+    # ---- workshop, accommodation and HSE items on a vessel's equipment list
+    (_rx(r"lathes?", r"milling(?: machines?)?"), "workshop.machine_tools"),
+    (
+        _rx(
+            r"(?:fixed |portable |potable )?welding machines?",
+            r"(?:straight |electrical )?cut(?:ting|off|-off) (?:machines?|saws?)",
+        ),
+        "workshop.welding",
+    ),
+    (
+        _rx(
+            r"bench (?:grinders?|vices?)",
+            r"(?:cast iron )?anvils?",
+            r"hydraulic press(?: machines?)?",
+            r"tool boards?",
+            r"ul?trasonic cleaners?",
+        ),
+        "workshop.workshop_equipment",
+    ),
+    (_rx(r"galley equipment", r"mess room equipment"), "accommodation.galley"),
+    (_rx(r"laundry equipment"), "accommodation.laundry"),
+    (_rx(r"gym equipment"), "accommodation.recreation"),
+    (_rx(r"(?:oil )?spill kits?"), "hse.spill"),
+    # ---- burner skids, starters, hull and cargo items
+    (
+        _rx(r"atomi[sz]ing skids?", r"gas supply skids?", r"(?:liquid )?fuel (?:back )?purge skids?"),
+        "heat_transfer.burner_skids",
+    ),
+    (_rx(r"pneumatic starting units?"), "rotating_aux.starting_systems"),
+    (_rx(r"bilge wells?"), "offshore_marine.marine_packages.bilge"),
+    (_rx(r"intermediate shafts?"), "offshore_marine.marine_equipment.thrusters"),
+    (_rx(r"snatch blocks?"), "offshore_marine.marine_equipment.winches"),
+    (_rx(r"automatic unloading systems?"), "offshore_marine.marine_packages.cargo_oil"),
+    (_rx(r"chemical dosing units?"), "packages.chemical_injection"),
+    (_rx(r"deck box(?:es)?"), "electrical"),  # solenoid valve cabinets on deck
     # ---- last resort: a panel or cabinet with nothing more specific is electrical
     (_rx(r"panels?", r"cabinets?", r"consoles?", r"junction box" + _P), "electrical"),
 )

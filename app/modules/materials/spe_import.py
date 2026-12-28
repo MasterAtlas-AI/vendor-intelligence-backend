@@ -23,6 +23,73 @@ import openpyxl
 
 from app.modules.equipment.spe_material_groups import BY_CODE, GROUPS, match_group
 
+# SPE groups filed under a finer (or a non-equipment) category than their group's equipment match gives.
+_REFINED = {
+    "DIAPG PG": "instrumentation.pressure.gauges",
+    "DIAPG DPG": "instrumentation.pressure.gauges",
+    "DIAPG PT": "instrumentation.pressure.transmitters",
+    "DIAPG DPT": "instrumentation.pressure.transmitters",
+    "DNGS": "piping.gaskets",
+    "DNGR": "piping.gaskets",
+    "DO": "materials.fuels",
+    "INSULATN": "materials.insulation",
+    "TRACING": "structural.heat_tracing",
+    "ELECTOOLS": "workshop.commissioning_tools",
+    "INSTTOOLS": "workshop.commissioning_tools",
+    "MARINETOOLS": "workshop.commissioning_tools",
+    "MECHTOOLS": "workshop.commissioning_tools",
+    "PROCESSTOOLS": "workshop.commissioning_tools",
+}
+
+# SPE's SAP service groups -> MasterAtlas service category. S0091 (office and site services) is split by its text.
+SERVICE_GROUPS = {
+    "ENGG": "engineering",
+    "SPL STUDY": "engineering.studies",
+    "PEER": "engineering.peer_review",
+    "SURVEY": "inspection.survey",
+    "TPI": "inspection.third_party",
+    "IVB": "inspection.verification",
+    "CLASS": "testing.class",
+    "TESTING": "testing",
+    "CALIBRATE": "calibration",
+    "COMM": "installation.commissioning",
+    "T&I": "installation.transport_installation",
+    "FLANGEMGT": "maintenance.flange_management",
+    "CONV&RNLE": "retrofit",
+    "CHARTER": "charter",
+    "MAN POWER": "manpower",
+    "CLEANING": "cleaning",
+    "FABRICATE": "fabrication",
+    "INSULATN": "insulation_tracing",
+    "TRACING": "insulation_tracing",
+    "SOFTWARE": "it_services",
+    "FLAG": "regulatory",
+    "TRAINING": "training",
+    "INSURANCE": "business.insurance",
+    "LEGAL": "business.legal",
+    "AGENCY": "business.agency",
+    "TRAVEL": "business.travel",
+    "MISC": "business",
+}
+_SERVICE_TEXT = (
+    (re.compile(r"leak test", re.I), "testing.leak_testing"),
+    (re.compile(r"lab(oratory)? test", re.I), "testing.lab_testing"),
+    (re.compile(r"\bAMC\b|annual maintenance", re.I), "long_term_service"),
+    (re.compile(r"\bIT\b|bandwidth|software|audio video", re.I), "it_services"),
+    (re.compile(r"survey", re.I), "inspection.survey"),
+    (re.compile(r"labou?r", re.I), "manpower"),
+    (re.compile(r"A/C|air.?condition|pest|water purifier|housekeeping", re.I), "facility_services"),
+)
+
+
+def service_category(group: str, text: str) -> str:
+    """The service category of an SPE service code: by its text where that is more specific than its group
+    ("Nitrogen Helium Leak Testing" is leak testing, an "OG-" office service by what it is), else by its group."""
+    for pattern, code in _SERVICE_TEXT:
+        if pattern.search(text) and (group in ("S0091", "TESTING") or code.startswith("testing.")):
+            return code
+    return SERVICE_GROUPS.get(group, "")
+
 
 def _clean(value: Any) -> str:
     return " ".join(str(value).split()) if value is not None else ""
@@ -41,6 +108,7 @@ class Code:
     sap_type: str = ""
     uom: str = ""
     category: str = ""  # MasterAtlas equipment category code
+    service_category: str = ""  # MasterAtlas service category code (service codes)
     attributes: dict[str, Any] = field(default_factory=dict)
     source_file: str = ""
     source_row: int | None = None
@@ -187,6 +255,9 @@ def read_spe_codes(folder: Path) -> tuple[list[Code], list[str]]:
         elif c.discipline == "Telecom":  # complete telecom packages per facility, voice recording
             c.category = "telecom"
         elif c.material_group == "PPE":
-            c.category = "safety"
-        # Not equipment, so no category: marine diesel oil (fuel), commissioning tool kits, services.
+            c.category = "hse.ppe"
+        c.category = _REFINED.get(c.material_group, c.category)
+    for c in codes.values():
+        if c.kind == "service":
+            c.service_category = service_category(c.material_group, c.short_text)
     return list(codes.values()), read

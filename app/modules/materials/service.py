@@ -16,7 +16,7 @@ from app.modules.equipment.spe_material_groups import ATTRIBUTE_KEY
 from app.modules.materials.fit import fit
 from app.modules.materials.models import MaterialCode
 from app.modules.materials.spe_import import Code, read_spe_codes
-from app.modules.taxonomy.models import EquipmentCategory
+from app.modules.taxonomy.models import EquipmentCategory, ServiceCategory
 
 CANDIDATES = (
     3000  # codes scored for one equipment line (a whole group or category; instruments run to thousands)
@@ -37,6 +37,8 @@ class MaterialCodeRead(BaseModel):
     uom: str
     category_code: str | None
     category_name: str | None
+    service_category_code: str | None = None  # service codes: the kind of service
+    service_category_name: str | None = None
     attributes: dict[str, Any]
     source_file: str
     source_row: int | None
@@ -120,21 +122,35 @@ class MaterialCodeService:
         total = await self.s.scalar(select(func.count()).select_from(MaterialCode).where(where)) or 0
         rows = (
             await self.s.execute(
-                select(MaterialCode, EquipmentCategory.code, EquipmentCategory.name)
+                select(
+                    MaterialCode,
+                    EquipmentCategory.code,
+                    EquipmentCategory.name,
+                    ServiceCategory.code,
+                    ServiceCategory.name,
+                )
                 .outerjoin(EquipmentCategory, EquipmentCategory.id == MaterialCode.category_id)
+                .outerjoin(ServiceCategory, ServiceCategory.id == MaterialCode.service_category_id)
                 .where(where)
                 .order_by(MaterialCode.discipline, MaterialCode.material_group, MaterialCode.code)
                 .limit(max(1, min(limit, 200)))
                 .offset(max(0, offset))
             )
         ).all()
-        return MaterialCodePage(items=[_read(m, cc, cn) for m, cc, cn in rows], total=total)
+        return MaterialCodePage(items=[_read(*r) for r in rows], total=total)
 
     async def get(self, code: str) -> MaterialCodeRead:
         row = (
             await self.s.execute(
-                select(MaterialCode, EquipmentCategory.code, EquipmentCategory.name)
+                select(
+                    MaterialCode,
+                    EquipmentCategory.code,
+                    EquipmentCategory.name,
+                    ServiceCategory.code,
+                    ServiceCategory.name,
+                )
                 .outerjoin(EquipmentCategory, EquipmentCategory.id == MaterialCode.category_id)
+                .outerjoin(ServiceCategory, ServiceCategory.id == MaterialCode.service_category_id)
                 .where(MaterialCode.tenant_id == self._tenant(), MaterialCode.code == code)
             )
         ).first()
@@ -206,12 +222,19 @@ class MaterialCodeService:
         return MaterialSummary(total=sum(g.count for g in groups), groups=groups)
 
 
-def _read(m: MaterialCode, category_code: str | None, category_name: str | None) -> MaterialCodeRead:
+def _read(
+    m: MaterialCode,
+    category_code: str | None,
+    category_name: str | None,
+    service_code: str | None = None,
+    service_name: str | None = None,
+) -> MaterialCodeRead:
     return MaterialCodeRead(
         id=m.id, kind=m.kind, code=m.code, short_text=m.short_text, description=m.description,
         discipline=m.discipline, item=m.item, material_group=m.material_group,
         material_group_name=m.material_group_name, sap_type=m.sap_type, uom=m.uom, category_code=category_code,
-        category_name=category_name, attributes=m.attributes or {}, source_file=m.source_file,
+        category_name=category_name, service_category_code=service_code, service_category_name=service_name,
+        attributes=m.attributes or {}, source_file=m.source_file,
         source_row=m.source_row,
     )  # fmt: skip
 
@@ -230,6 +253,9 @@ async def load_codes(
     )
     categories = {
         code: cid for cid, code in (await s.execute(select(EquipmentCategory.id, EquipmentCategory.code)))
+    }
+    services = {
+        code: cid for cid, code in (await s.execute(select(ServiceCategory.id, ServiceCategory.code)))
     }
     await s.execute(delete(MaterialCode).where(MaterialCode.tenant_id == tenant_id))
 
@@ -250,6 +276,7 @@ async def load_codes(
             sap_type=cut(c.sap_type, 10),
             uom=cut(c.uom, 10),
             category_id=categories.get(c.category),
+            service_category_id=services.get(c.service_category),
             attributes=c.attributes,
             source_file=cut(c.source_file, 200),
             source_row=c.source_row,

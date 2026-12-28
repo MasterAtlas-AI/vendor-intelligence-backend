@@ -659,7 +659,7 @@ class EquipmentService:
         """One page of purchase orders, newest first, with the total: for projects with thousands of PO lines
         (e.g. a SAP PO report). `q` matches the PO number, vendor, description, SAP code or PO text."""
         self._need(P.EQUIPMENT_READ)
-        where = self._procurement_filters(project_id, vendor_id, equipment_id, q, with_equipment)
+        where = await self._procurement_filters(project_id, vendor_id, equipment_id, q, with_equipment)
         total = await self.s.scalar(select(func.count()).select_from(ProcurementRecord).where(*where)) or 0
         stmt = (
             select(ProcurementRecord, Project.name)
@@ -689,7 +689,7 @@ class EquipmentService:
         """A page of purchase orders, newest first, each with its matching lines (the same filters as
         procurement_page): a SAP PO with 40 lines is one order, not 40 rows."""
         self._need(P.EQUIPMENT_READ)
-        where = self._procurement_filters(project_id, vendor_id, None, q, with_equipment)
+        where = await self._procurement_filters(project_id, vendor_id, None, q, with_equipment)
         key = func.coalesce(func.nullif(ProcurementRecord.po_number, ""), cast(ProcurementRecord.id, String))
         groups = (
             select(
@@ -745,7 +745,7 @@ class EquipmentService:
             )
         return ProcurementOrderPage(items=items, total=int(total), total_lines=int(total_lines))
 
-    def _procurement_filters(
+    async def _procurement_filters(
         self,
         project_id: uuid.UUID | None,
         vendor_id: uuid.UUID | None,
@@ -762,13 +762,26 @@ class EquipmentService:
             where.append(ProcurementRecord.equipment_id == equipment_id)
         if with_equipment:
             where.append(ProcurementRecord.equipment_id.is_not(None))
-        for word in q.split()[:6]:
+        words = re.findall(r"[\w&./-]+", q)
+        # Several words naming a vendor as typed ("A Star Technical Service"): only that vendor's POs, not every PO
+        # whose text has each word somewhere ("Energy STAR ... technical spec ... warranty services"). Item words
+        # still match one by one, since SAP texts reorder them ("VALVE, CONTROL").
+        if len(words) > 1:
+            named = r"\m" + r"\s+".join(map(re.escape, words)) + r"\M"
+            vendor = ProcurementRecord.vendor_name.op("~*")(named)
+            if await self.s.scalar(select(ProcurementRecord.id).where(*where, vendor).limit(1)) is not None:
+                return [*where, vendor]
+        # Otherwise every word must appear as a whole word ("star" doesn't match "start"; a plural still matches), in
+        # the vendor's name or the item text; a PO number may be typed in part. Single letters ("A Star") are skipped.
+        words = [w for w in words if len(w) > 1] or words
+        for word in words[:6]:
             like = f"%{word.replace('%', '').replace('_', '')}%"
+            whole = rf"\m{re.escape(word)}(s|es)?\M"
             where.append(
                 or_(
                     ProcurementRecord.po_number.ilike(like),
-                    ProcurementRecord.vendor_name.ilike(like),
-                    ProcurementRecord.notes.ilike(like),
+                    ProcurementRecord.vendor_name.op("~*")(whole),
+                    ProcurementRecord.notes.op("~*")(whole),
                 )
             )
         return where
@@ -977,7 +990,10 @@ class EquipmentService:
                         func.distinct(
                             func.concat(
                                 ProcurementRecord.project_id,
-                                func.coalesce(func.nullif(ProcurementRecord.po_number, ""), cast(ProcurementRecord.id, String)),
+                                func.coalesce(
+                                    func.nullif(ProcurementRecord.po_number, ""),
+                                    cast(ProcurementRecord.id, String),
+                                ),
                             )
                         )
                     ).filter(ProcurementRecord.record_type == "po"),

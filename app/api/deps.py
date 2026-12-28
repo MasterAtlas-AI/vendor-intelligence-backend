@@ -41,14 +41,20 @@ async def get_principal(
     authorization: Annotated[str | None, Header()] = None,
     x_api_key: Annotated[str | None, Header()] = None,
     x_act_as_tenant: Annotated[uuid.UUID | None, Header()] = None,
+    x_on_behalf_of: Annotated[str | None, Header()] = None,
 ) -> Principal:
     if authorization:
         scheme, _, token = authorization.partition(" ")
         if scheme.lower() != "bearer" or not token:
             raise Unauthenticated("Expected 'Authorization: Bearer <token>'")
         principal = await auth.resolve_bearer(token)
+        if x_api_key:  # a user signed in through an app (SPE-Valvesheet), which also sends its key
+            principal = await auth.apply_app_key(
+                principal, x_api_key, request.client.host if request.client else None
+            )
     elif x_api_key:
         principal = await auth.resolve_api_key(x_api_key, request.client.host if request.client else None)
+        principal = await auth.apply_acting_user(principal, x_on_behalf_of)
     else:
         raise Unauthenticated(headers={"WWW-Authenticate": "Bearer"})
 

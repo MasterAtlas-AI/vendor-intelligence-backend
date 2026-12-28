@@ -5,9 +5,10 @@ sessions. This is the only module allowed to do that on behalf of an unauthentic
 """
 
 import ipaddress
+import time
 import uuid
 from contextlib import AbstractAsyncContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -28,7 +29,7 @@ from app.core.security import (
 )
 from app.db.session import open_session
 from app.domain.enums import ActorType, UserStatus, UserTokenPurpose
-from app.domain.permissions import permissions_for_platform_roles
+from app.domain.permissions import P, permissions_for_platform_roles
 from app.domain.principal import Principal, TenantContext
 from app.infra.email import password_reset_email
 from app.infra.rate_limit import seconds_left
@@ -54,6 +55,11 @@ def _invalid_credentials() -> Unauthenticated:
 
 
 API_KEY_TOUCH_INTERVAL = timedelta(seconds=60)
+ACTING_USER_CACHE_SECONDS = (
+    60.0  # how long a role change takes to reach an app's calls made on that user's behalf
+)
+# (tenant, email) -> (looked up at, the user's tenant permissions, or None if the email is not a user of the tenant)
+_acting_users: dict[tuple[uuid.UUID, str], tuple[float, frozenset[str] | None]] = {}
 
 
 @dataclass(frozen=True)
@@ -375,6 +381,56 @@ class AuthService:
                 headers={"Retry-After": str(seconds_left(60)), "X-RateLimit-Limit": str(limit)},
             )
         return principal
+
+    async def acting_user_permissions(self, tenant_id: uuid.UUID, email: str) -> frozenset[str] | None:
+        """The tenant permissions of the organization's user with this email (none if the account is not active),
+        or None when no user of the organization has it. Cached briefly: an app sends it with every call."""
+        key = (tenant_id, email)
+        now = time.monotonic()
+        hit = _acting_users.get(key)
+        if hit and now - hit[0] < ACTING_USER_CACHE_SECONDS:
+            return hit[1]
+        async with self._platform_session() as s:
+            user = await s.scalar(select(User).where(User.tenant_id == tenant_id, User.email == email))
+            perms = (
+                None
+                if user is None
+                else frozenset(user.tenant_permissions)
+                if user.status == UserStatus.ACTIVE
+                else frozenset()
+            )
+        if len(_acting_users) > 5000:
+            _acting_users.clear()
+        _acting_users[key] = (now, perms)
+        return perms
+
+    async def apply_app_key(self, principal: Principal, raw_key: str, client_ip: str | None) -> Principal:
+        """A user signed in through an app that also sends its own API key. The user's roles apply, with one addition:
+        a Tenant Admin may review the shared knowledge base's proposals through an app whose key was granted that
+        (no organization role can hold it; the key was created by a curator for exactly this)."""
+        app = await self.resolve_api_key(raw_key, client_ip)
+        if principal.kind != "user" or app.tenant_id is None or app.tenant_id != principal.tenant_id:
+            raise Forbidden("This API key and this user belong to different organizations")
+        if "tenant_admin" in principal.roles and app.has(P.KNOWLEDGE_APPROVE):
+            return replace(principal, permissions=principal.permissions | {P.KNOWLEDGE_APPROVE.value})
+        return principal
+
+    async def apply_acting_user(self, principal: Principal, email: str | None) -> Principal:
+        """An app calling with an API key on behalf of one of its users (X-On-Behalf-Of, e.g. the SPE-Valvesheet
+        portal): when that person is a user of the organization here, commercial values (PO amounts, quotes, prices)
+        follow their own roles, not the key's. Other permissions stay the key's: the app controls its own access."""
+        who = (email or "").strip().lower()[:320]
+        if principal.kind != "api_key" or not who or principal.tenant_id is None:
+            return principal
+        perms = await self.acting_user_permissions(principal.tenant_id, who)
+        if perms is None:  # not a user here: the app's own rules apply
+            return replace(principal, email=who)
+        allowed = (
+            principal.permissions
+            if P.COMMERCIAL_READ in perms
+            else principal.permissions - {P.COMMERCIAL_READ}
+        )
+        return replace(principal, permissions=frozenset(allowed), email=who)
 
     async def current_user(self, principal: Principal) -> CurrentUser:
         if principal.kind != "user":

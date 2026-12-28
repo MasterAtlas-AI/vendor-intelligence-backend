@@ -37,6 +37,10 @@ class MaterialCode(Entity, TenantScoped, Base):
     category_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("equipment_categories.id", ondelete="SET NULL")
     )
+    # a service code's service category (engineering, TPI, charter...); material codes have an equipment category
+    service_category_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("service_categories.id", ondelete="SET NULL")
+    )
     # MOC, size, rating, end connection, actuator, area classification, valuation class... as the sheet gives them
     attributes: Mapped[dict[str, Any]] = mapped_column(default=dict)
     source_file: Mapped[str] = mapped_column(String(200), default="")

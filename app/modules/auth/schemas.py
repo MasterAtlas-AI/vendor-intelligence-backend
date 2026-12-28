@@ -38,6 +38,18 @@ class TokenResponse(BaseModel):
     user: CurrentUser
 
 
+class AppTokenResponse(TokenResponse):
+    """Sign-in through an app that calls with its API key (SPE-Valvesheet): the refresh token comes in the body, since
+    the app runs on another site and cannot use this server's refresh cookie."""
+
+    refresh_token: str
+
+
+class AppRefreshRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    refresh_token: str = Field(min_length=1, max_length=512)
+
+
 class PasswordForgotRequest(BaseModel):
     email: EmailStr
 
